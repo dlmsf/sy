@@ -47,6 +47,12 @@ class ClipboardMonitor {
         // Next-diff mode: after commands finish, the next clipboard content must be
         // different from the last one before it gets processed automatically.
         this.nextDiffMode = false;
+
+        // Sync-paths mode (-s): header paths that are outside the current
+        // directory are fixed to the similar path here, after asking.
+        this.syncPathMode = false;
+        // Content with the fixed paths, consumed by writeToFile (-s mode only).
+        this.syncedContent = null;
     }
 
     async question(query) {
@@ -291,6 +297,10 @@ class ClipboardMonitor {
             }
             
             await fs.writeFile(this.outputPath, content, 'utf8');
+            if (this.syncedContent !== null) {
+                await fs.writeFile(this.outputPath, this.syncedContent, 'utf8');
+                this.syncedContent = null;
+            }
             console.log(`[${new Date().toISOString()}] Clipboard content written to ${this.outputPath}`);
             return true;
         } catch (error) {
@@ -386,6 +396,161 @@ class ClipboardMonitor {
         }
 
         return true;
+    }
+
+    // -s mode (Sync Paths): walks the header paths of the tag blocks. For each one it
+    // calls visit(rawPath); when visit returns a string, that string replaces the path.
+    // Returns the (possibly rewritten) content.
+    mapHeaderPaths(content, visit) {
+        const startTag = '[' + 'CODEREPLACER-START' + ']';
+        const pathTag = 'PA' + 'TH=' + "'";
+        let out = '';
+        let pos = 0;
+        while (true) {
+            const startIdx = content.indexOf(startTag, pos);
+            if (startIdx === -1) break;
+            let i = startIdx + startTag.length;
+            while (i < content.length && content.charCodeAt(i) <= 32) i++;
+            if (!content.startsWith(pathTag, i)) {
+                out += content.slice(pos, i);
+                pos = i;
+                continue;
+            }
+            const valueStart = i + pathTag.length;
+            const valueEnd = content.indexOf("'", valueStart);
+            if (valueEnd === -1) break;
+            const rawPath = content.slice(valueStart, valueEnd);
+            const replaced = visit(rawPath);
+            out += content.slice(pos, valueStart) + (typeof replaced === 'string' ? replaced : rawPath);
+            pos = valueEnd;
+        }
+        return out + content.slice(pos);
+    }
+
+    // -s mode (Sync Paths): finds the header paths that are outside the current
+    // directory and the similar path of each one inside it. The previous base
+    // (old root) is the part of the received path before the longest suffix that
+    // already exists in the current directory.
+    async findSimilarPathMap(content) {
+        const result = { outside: [], oldRoot: null, pairs: [], unresolved: [] };
+        const entries = [];
+        this.mapHeaderPaths(content, (rawPath) => {
+            if (result.outside.includes(rawPath)) return null;
+            const resolved = path.resolve(rawPath);
+            const relative = path.relative(this.currentRoot, resolved);
+            if (relative.startsWith('..') || path.isAbsolute(relative)) {
+                result.outside.push(rawPath);
+                entries.push({
+                    rawPath: rawPath,
+                    resolved: resolved,
+                    segs: resolved.split(path.sep).filter(Boolean),
+                    exact: null,
+                    exactRoot: null
+                });
+            }
+            return null;
+        });
+        if (entries.length === 0) return result;
+
+        const exists = async (target) => {
+            try {
+                await fs.stat(target);
+                return true;
+            } catch (error) {
+                return false;
+            }
+        };
+
+        // 1) longest suffix of each received path that already exists in the current directory
+        const votes = new Map();
+        for (const entry of entries) {
+            for (let k = 0; k < entry.segs.length; k++) {
+                const target = path.join(this.currentRoot, ...entry.segs.slice(k));
+                if (await exists(target)) {
+                    entry.exact = target;
+                    entry.exactRoot = path.sep + entry.segs.slice(0, k).join(path.sep);
+                    votes.set(entry.exactRoot, (votes.get(entry.exactRoot) || 0) + 1);
+                    break;
+                }
+            }
+        }
+
+        // 2) previous base = the old root that explains most of the paths
+        let bestVotes = 0;
+        for (const [root, count] of votes) {
+            if (count > bestVotes) {
+                bestVotes = count;
+                result.oldRoot = root;
+            }
+        }
+
+        // 3) similar path of each received path inside the current directory
+        for (const entry of entries) {
+            let target = null;
+            if (result.oldRoot) {
+                const rel = path.relative(result.oldRoot, entry.resolved);
+                if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+                    target = path.join(this.currentRoot, rel);
+                }
+            }
+            if (!target && entry.exact) {
+                target = entry.exact;
+            }
+            if (!target) {
+                // New file: longest suffix (2+ segments) whose parent directory exists here
+                for (let k = 0; k <= entry.segs.length - 2; k++) {
+                    const candidate = path.join(this.currentRoot, ...entry.segs.slice(k));
+                    if (await exists(path.dirname(candidate))) {
+                        target = candidate;
+                        break;
+                    }
+                }
+            }
+            if (target && !target.includes("'")) {
+                result.pairs.push({ from: entry.rawPath, to: target });
+            } else {
+                result.unresolved.push(entry.rawPath);
+            }
+        }
+        return result;
+    }
+
+    // -s mode (Sync Paths): rewrites the header paths using the mapping.
+    rewriteCodeReplacerPaths(content, mapping) {
+        return this.mapHeaderPaths(content, (rawPath) => (mapping.has(rawPath) ? mapping.get(rawPath) : null));
+    }
+
+    // -s mode (Sync Paths): rings the terminal bell and asks (every time paths differ).
+    // Returns the content with the fixed paths, the same content when nothing differs,
+    // or null when it must be skipped.
+    async syncCodeReplacerPaths(content) {
+        const info = await this.findSimilarPathMap(content);
+        if (info.outside.length === 0) {
+            return content;
+        }
+
+        process.stdout.write('\x07');
+        console.log('🧭 Sync Paths (-s): the clipboard paths differ from the current directory.');
+        console.log(`   Current directory: ${this.currentRoot}`);
+        if (info.oldRoot) {
+            console.log(`   Previous base:     ${info.oldRoot}`);
+        }
+        info.pairs.forEach(p => console.log(`   ${p.from}  ->  ${p.to}`));
+        info.unresolved.forEach(p => console.log(`   ${p}  ->  (no similar path found here)`));
+
+        if (info.unresolved.length > 0) {
+            console.log('✗ Sync Paths: no similar path found for every path, nothing was changed.');
+            return null;
+        }
+
+        const answer = await this.question('Apply the changes here, fixing the paths to the current directory? (y/n): ');
+        if (answer.trim().toLowerCase() !== 'y') {
+            console.log('✗ Sync Paths: skipped, nothing was changed.');
+            return null;
+        }
+
+        console.log('✓ Sync Paths: paths fixed to the current directory.');
+        return this.rewriteCodeReplacerPaths(content, new Map(info.pairs.map(p => [p.from, p.to])));
     }
 
     // Capture terminal info including session ID
@@ -555,7 +720,17 @@ class ClipboardMonitor {
                 console.log('✓ Tag Restrict Mode: CODEREPLACER tags detected.');
             }
 
-            if (!this.validateCodeReplacerPaths(currentContent)) {
+            this.syncedContent = null;
+            if (this.syncPathMode) {
+                const syncedContent = await this.syncCodeReplacerPaths(currentContent);
+                if (syncedContent === null) {
+                    console.log('='.repeat(60) + '\n');
+                    return;
+                }
+                this.syncedContent = syncedContent !== currentContent ? syncedContent : null;
+            }
+
+            if (!this.validateCodeReplacerPaths(this.syncedContent !== null ? this.syncedContent : currentContent)) {
                 console.log('✗ Clipboard content rejected due to path validation failure.');
                 console.log('='.repeat(60) + '\n');
                 return;
@@ -939,6 +1114,9 @@ class ClipboardMonitor {
                 console.log(`   Tracking shell PID: ${this.trackerShellPid}`);
             }
         }
+        if (this.syncPathMode) {
+            console.log('🧭 SYNC PATHS MODE (-s): header paths that differ from the current directory will be fixed after asking');
+        }
         console.log('Press P to pause/resume monitoring');
         console.log('Press Ctrl+C to stop monitoring...');
         console.log('='.repeat(60) + '\n');
@@ -1025,6 +1203,14 @@ class BackgroundClipboardMonitor {
         this.pauseAfterMode = ${pauseAfterMode};
         this.pauseAfterAutoMode = ${pauseAfterAutoMode};
         this.nextDiffMode = ${nextDiffMode};
+        this.syncPathMode = ${this.syncPathMode};
+        this.syncedContent = null;
+        this.stoppedShellPid = null;
+        process.on('exit', () => {
+            if (this.stoppedShellPid) {
+                try { process.kill(this.stoppedShellPid, 'SIGCONT'); } catch (e) { /* ignore */ }
+            }
+        });
         this.profileName = '${profileName || ''}';
         
         this.logFile = path.join(os.homedir(), '.clipboard-monitor', 'clipwait-bg-' + BG_TOKEN + '.log');
@@ -1083,6 +1269,10 @@ class BackgroundClipboardMonitor {
             }
             
             await fs.writeFile(this.outputPath, content, 'utf8');
+            if (this.syncedContent !== null) {
+                await fs.writeFile(this.outputPath, this.syncedContent, 'utf8');
+                this.syncedContent = null;
+            }
             this.log('✓ Clipboard content written to ' + this.outputPath);
             return true;
         } catch (error) {
@@ -1239,8 +1429,10 @@ class BackgroundClipboardMonitor {
     async checkDirectoryChange() {
         const activePid = await this.findActiveShellPid();
         if (activePid && activePid !== this.trackerShellPid) {
-            this.log('🔄 Active shell changed: ' + this.trackerShellPid + ' → ' + activePid);
-            this.trackerShellPid = activePid;
+            if (!this.syncPathMode || !(await this.shellExists(this.trackerShellPid))) {
+                this.log('🔄 Active shell changed: ' + this.trackerShellPid + ' → ' + activePid);
+                this.trackerShellPid = activePid;
+            }
         }
 
         if (!this.trackerShellPid) return;
@@ -1251,6 +1443,10 @@ class BackgroundClipboardMonitor {
         this.lastTrackedDir = newDir;
         this.log('🔄 Terminal directory changed: ' + newDir);
         await this.updateMetadataActivity('directory', newDir);
+
+        // -s mode: the base directory is decided only from the terminal's foreground
+        // shell when a question is asked, so this tracker must not change it.
+        if (this.syncPathMode) return;
         
         // Check if new directory is inside the current root
         const relative = path.relative(this.currentRoot, newDir);
@@ -1411,7 +1607,16 @@ class BackgroundClipboardMonitor {
                 this.log('✓ Tag Restrict Mode: CODEREPLACER tags detected');
             }
             
-            if (!this.validateCodeReplacerPaths(currentContent)) {
+            this.syncedContent = null;
+            if (this.syncPathMode) {
+                const syncedContent = await this.syncCodeReplacerPaths(currentContent);
+                if (syncedContent === null) {
+                    return;
+                }
+                this.syncedContent = syncedContent !== currentContent ? syncedContent : null;
+            }
+
+            if (!this.validateCodeReplacerPaths(this.syncedContent !== null ? this.syncedContent : currentContent)) {
                 this.log('✗ Clipboard content rejected due to path validation failure');
                 return;
             }
@@ -1450,9 +1655,404 @@ class BackgroundClipboardMonitor {
         }
     }
     
+    // -s mode (Sync Paths): same logic as the interactive monitor, but the question
+    // is asked directly in the tracked terminal (the answer is read from there).
+    mapHeaderPaths(content, visit) {
+        const startTag = '[' + 'CODEREPLACER-START' + ']';
+        const pathTag = 'PA' + 'TH=' + "'";
+        let out = '';
+        let pos = 0;
+        while (true) {
+            const startIdx = content.indexOf(startTag, pos);
+            if (startIdx === -1) break;
+            let i = startIdx + startTag.length;
+            while (i < content.length && content.charCodeAt(i) <= 32) i++;
+            if (!content.startsWith(pathTag, i)) {
+                out += content.slice(pos, i);
+                pos = i;
+                continue;
+            }
+            const valueStart = i + pathTag.length;
+            const valueEnd = content.indexOf("'", valueStart);
+            if (valueEnd === -1) break;
+            const rawPath = content.slice(valueStart, valueEnd);
+            const replaced = visit(rawPath);
+            out += content.slice(pos, valueStart) + (typeof replaced === 'string' ? replaced : rawPath);
+            pos = valueEnd;
+        }
+        return out + content.slice(pos);
+    }
+
+    async findSimilarPathMap(content) {
+        const result = { outside: [], oldRoot: null, pairs: [], unresolved: [] };
+        const entries = [];
+        this.mapHeaderPaths(content, (rawPath) => {
+            if (result.outside.includes(rawPath)) return null;
+            const resolved = path.resolve(rawPath);
+            const relative = path.relative(this.currentRoot, resolved);
+            if (relative.startsWith('..') || path.isAbsolute(relative)) {
+                result.outside.push(rawPath);
+                entries.push({
+                    rawPath: rawPath,
+                    resolved: resolved,
+                    segs: resolved.split(path.sep).filter(Boolean),
+                    exact: null,
+                    exactRoot: null
+                });
+            }
+            return null;
+        });
+        if (entries.length === 0) return result;
+
+        const exists = async (target) => {
+            try {
+                await fs.stat(target);
+                return true;
+            } catch (error) {
+                return false;
+            }
+        };
+
+        const votes = new Map();
+        for (const entry of entries) {
+            for (let k = 0; k < entry.segs.length; k++) {
+                const target = path.join(this.currentRoot, ...entry.segs.slice(k));
+                if (await exists(target)) {
+                    entry.exact = target;
+                    entry.exactRoot = path.sep + entry.segs.slice(0, k).join(path.sep);
+                    votes.set(entry.exactRoot, (votes.get(entry.exactRoot) || 0) + 1);
+                    break;
+                }
+            }
+        }
+
+        let bestVotes = 0;
+        for (const [root, count] of votes) {
+            if (count > bestVotes) {
+                bestVotes = count;
+                result.oldRoot = root;
+            }
+        }
+
+        for (const entry of entries) {
+            let target = null;
+            if (result.oldRoot) {
+                const rel = path.relative(result.oldRoot, entry.resolved);
+                if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+                    target = path.join(this.currentRoot, rel);
+                }
+            }
+            if (!target && entry.exact) {
+                target = entry.exact;
+            }
+            if (!target) {
+                for (let k = 0; k <= entry.segs.length - 2; k++) {
+                    const candidate = path.join(this.currentRoot, ...entry.segs.slice(k));
+                    if (await exists(path.dirname(candidate))) {
+                        target = candidate;
+                        break;
+                    }
+                }
+            }
+            if (target && !target.includes("'")) {
+                result.pairs.push({ from: entry.rawPath, to: target });
+            } else {
+                result.unresolved.push(entry.rawPath);
+            }
+        }
+        return result;
+    }
+
+    rewriteCodeReplacerPaths(content, mapping) {
+        return this.mapHeaderPaths(content, (rawPath) => (mapping.has(rawPath) ? mapping.get(rawPath) : null));
+    }
+
+    async shellExists(pid) {
+        if (!pid) return false;
+        try {
+            await fs.access('/proc/' + pid);
+            return true;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    // Finds the shell that is in the foreground of the tracked terminal straight from
+    // the terminal itself (ps lists the processes of that tty with their group, their
+    // session and the foreground group of the tty). A shell that is the foreground group
+    // is waiting at its prompt. Returns { pid, pgid, cwd } or null.
+    getTerminalForegroundShell() {
+        if (!this.trackerTty || this.trackerTty === '?') return null;
+        const shellNames = ['bash', 'zsh', 'sh', 'fish', 'ksh', 'tcsh', 'dash'];
+        let out = '';
+        try {
+            out = execSync('ps -t ' + this.trackerTty + ' -o pid=,pgid=,tpgid=,sess=,comm= 2>/dev/null').toString();
+        } catch (error) {
+            return null;
+        }
+        let fallback = null;
+        for (const line of out.split('\\n')) {
+            const parts = line.trim().split(' ').filter(Boolean);
+            if (parts.length < 5) continue;
+            const pid = parseInt(parts[0], 10);
+            const pgid = parseInt(parts[1], 10);
+            const tpgid = parseInt(parts[2], 10);
+            const sess = parseInt(parts[3], 10);
+            const comm = parts.slice(4).join(' ').replace(/^-/, '');
+            if (!(pid === pgid && pgid === tpgid && shellNames.includes(comm))) continue;
+            const cwd = this.getShellCwd(pid);
+            if (!cwd) continue;
+            const found = { pid: pid, pgid: pgid, cwd: cwd };
+            if (pid === sess) return found;
+            if (!fallback) fallback = found;
+        }
+        return fallback;
+    }
+
+    // Waits (up to 5 minutes) until the terminal has a shell waiting at its prompt.
+    async waitForTerminalPrompt() {
+        const deadline = Date.now() + 5 * 60 * 1000;
+        let waitLogged = false;
+        while (this.isMonitoring && Date.now() < deadline) {
+            const fg = this.getTerminalForegroundShell();
+            if (fg) return fg;
+            if (!waitLogged) {
+                this.log('⏳ Waiting for the terminal prompt to be free to ask the question...');
+                waitLogged = true;
+            }
+            await new Promise(resolve => setTimeout(resolve, 300));
+        }
+        this.log('✗ Terminal prompt was not free in time, question skipped');
+        return null;
+    }
+
+    // Aligns the base directory used by -s mode with the REAL directory of the shell
+    // that is in the foreground of the terminal (its nearest .git root, or the
+    // directory itself when there is none). It only changes this background process
+    // (its own directory), never the shell.
+    async applySyncRoot(cwd) {
+        if (!this.syncPathMode || !cwd) return;
+
+        let root = cwd;
+        let dir = cwd;
+        while (dir !== path.dirname(dir)) {
+            try {
+                const stats = await fs.stat(path.join(dir, '.git'));
+                if (stats.isDirectory()) {
+                    root = dir;
+                    break;
+                }
+            } catch (e) { /* .git not found, continue upward */ }
+            dir = path.dirname(dir);
+        }
+
+        this.lastTrackedDir = cwd;
+        if (root !== this.currentRoot) {
+            this.log('📁 Sync Paths: base directory set to the terminal directory: ' + root);
+            this.currentRoot = root;
+            try { process.chdir(root); } catch (e) { /* ignore */ }
+            if (this.profileName && this.config.profiles && this.config.profiles[this.profileName]) {
+                const profile = this.config.profiles[this.profileName];
+                this.outputPath = path.join(root, profile.outputFile || this.profileName);
+            }
+        }
+    }
+
+    // Opens the tracked terminal device without making it the controlling terminal.
+    async openTerminal() {
+        if (!this.trackerTty || this.trackerTty === '?') {
+            this.log('⚠ No terminal TTY available to ask the question');
+            return null;
+        }
+        const c = fs.constants || {};
+        const flags = (c.O_RDWR || 2) | (c.O_NOCTTY || 256);
+        try {
+            return await fs.open('/dev/' + this.trackerTty, flags);
+        } catch (error) {
+            this.log('⚠ Could not open terminal: ' + error.message);
+            return null;
+        }
+    }
+
+    async writeToTerminal(text) {
+        const fh = await this.openTerminal();
+        if (!fh) return false;
+        try {
+            await fh.write(text);
+            return true;
+        } catch (error) {
+            this.log('⚠ Could not write to terminal: ' + error.message);
+            return false;
+        } finally {
+            try { await fh.close(); } catch (e) { /* ignore */ }
+        }
+    }
+
+    // Asks a y/n question directly in the tracked terminal. The question is drawn on the
+    // terminal alternate screen, so the normal screen (prompt, cursor, current path) is
+    // left exactly as it was. The foreground process group of the terminal (the shell at
+    // its prompt, found by getTerminalForegroundShell) is paused while the question is
+    // open so the shell does not receive the answer, then it is resumed.
+    // Returns 'y', 'n' or null (no answer / not possible).
+    async askOnTerminal(text, fgPgid) {
+        const deadline = Date.now() + 5 * 60 * 1000;
+        if (!this.trackerTty || this.trackerTty === '?') {
+            this.log('⚠ No terminal TTY available to ask the question');
+            return null;
+        }
+        if (!fgPgid || fgPgid <= 1) {
+            this.log('✗ No shell found in the terminal, question skipped');
+            return null;
+        }
+        const ttyPath = '/dev/' + this.trackerTty;
+
+        let answer = null;
+        let fh = null;
+        let savedStty = null;
+        let altScreen = false;
+        try {
+            fh = await this.openTerminal();
+            if (!fh) return null;
+            savedStty = execSync('stty -F ' + ttyPath + ' -g').toString().trim();
+            process.kill(-fgPgid, 'SIGSTOP');
+            this.stoppedShellPid = -fgPgid;
+            execSync('stty -F ' + ttyPath + ' -icanon -echo min 0 time 2');
+            altScreen = true;
+            await fh.write('\\x1b[?1049h\\x1b[2J\\x1b[H' + text);
+
+            const buf = Buffer.alloc(32);
+            while (this.isMonitoring && Date.now() < deadline) {
+                const res = await fh.read(buf, 0, buf.length, null);
+                if (!res.bytesRead) continue;
+                const typed = buf.toString('utf8', 0, res.bytesRead).toLowerCase();
+                let found = null;
+                for (const ch of typed) {
+                    if (ch === 'y' || ch === 'n' || ch === '\\u0003') {
+                        found = ch === 'y' ? 'y' : 'n';
+                        break;
+                    }
+                }
+                if (found) {
+                    answer = found;
+                    await fh.write(found + '\\r\\n');
+                    break;
+                }
+            }
+        } catch (error) {
+            this.log('⚠ Could not ask the question in the terminal: ' + error.message);
+        } finally {
+            if (altScreen && fh) {
+                try { await fh.write('\\x1b[?1049l'); } catch (e) { /* ignore */ }
+            }
+            if (savedStty) {
+                try { execSync('stty -F ' + ttyPath + ' ' + savedStty); } catch (e) { /* ignore */ }
+            }
+            if (this.stoppedShellPid) {
+                try { process.kill(this.stoppedShellPid, 'SIGCONT'); } catch (e) { /* ignore */ }
+                this.stoppedShellPid = null;
+            }
+            if (fh) {
+                try { await fh.close(); } catch (e) { /* ignore */ }
+            }
+        }
+        return answer;
+    }
+
+    // Asks the y/n question in a desktop dialog (zenity / kdialog), without touching the
+    // terminal, the shell or any signal. Returns 'y', 'n', null (timeout) or undefined when
+    // no dialog tool or display is available (the caller then uses the terminal question).
+    async askWithDialog(text) {
+        const q = (s) => this.shellQuote(s);
+        const safe = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        const candidates = [
+            ['zenity', 'zenity --question --title ' + q('ClipWait -s') + ' --width 640 --ok-label Yes --cancel-label No --text ' + q(safe)],
+            ['kdialog', 'kdialog --title ' + q('ClipWait -s') + ' --yesno ' + q(String(text))]
+        ];
+        for (const [name, cmd] of candidates) {
+            try {
+                execSync('command -v ' + name + ' >/dev/null 2>&1', { shell: '/bin/sh' });
+            } catch (e) {
+                continue;
+            }
+            try {
+                await execAsync(cmd, { timeout: 5 * 60 * 1000 });
+                return 'y';
+            } catch (error) {
+                const err = ((error && error.stderr) || '') + ((error && error.message) || '');
+                if (error && error.killed) return null;
+                if (/display|Unable to init|Unknown option|unrecognized|Usage/i.test(err)) continue;
+                if (error && error.code === 1) return 'n';
+                continue;
+            }
+        }
+        return undefined;
+    }
+
+    async syncCodeReplacerPaths(content) {
+        let fg = this.getTerminalForegroundShell();
+        if (fg) await this.applySyncRoot(fg.cwd);
+        let info = await this.findSimilarPathMap(content);
+        if (info.outside.length === 0) {
+            return content;
+        }
+
+        if (!fg) {
+            fg = await this.waitForTerminalPrompt();
+            if (!fg) return null;
+            await this.applySyncRoot(fg.cwd);
+            info = await this.findSimilarPathMap(content);
+            if (info.outside.length === 0) {
+                return content;
+            }
+        }
+
+        const lines = [];
+        lines.push('\\x07🧭 ClipWait -s: the clipboard paths differ from the current directory.');
+        lines.push('   Current directory: ' + this.currentRoot);
+        if (info.oldRoot) {
+            lines.push('   Previous base:     ' + info.oldRoot);
+        }
+        info.pairs.forEach(p => lines.push('   ' + p.from + '  ->  ' + p.to));
+        info.unresolved.forEach(p => lines.push('   ' + p + '  ->  (no similar path found here)'));
+
+        this.log('🧭 Sync Paths: clipboard paths differ from ' + this.currentRoot);
+        info.pairs.forEach(p => this.log('   ' + p.from + ' -> ' + p.to));
+        info.unresolved.forEach(p => this.log('   ' + p + ' -> (no similar path found here)'));
+
+        if (info.unresolved.length > 0) {
+            await this.writeToTerminal('\\x07');
+            this.log('✗ Sync Paths: no similar path found for every path, content skipped');
+            return null;
+        }
+
+        const dialogBody = lines.map(l => l.replace('\\x07', '')).join('\\n');
+        this.log('❓ Asking in a dialog (terminal untouched)...');
+        let answer = await this.askWithDialog(dialogBody + '\\n\\nApply the changes here, fixing the paths to the current directory?');
+        if (answer === undefined) {
+            lines.push('Apply the changes here, fixing the paths to the current directory? (y/n): ');
+            this.log('❓ No dialog available, asking in the terminal...');
+            answer = await this.askOnTerminal(lines.join('\\r\\n'), fg.pgid);
+        }
+
+        if (answer !== 'y') {
+            this.log(answer === null ? '✗ Sync Paths: no answer received, content skipped' : '✗ Sync Paths: answered no, content skipped');
+            return null;
+        }
+
+        this.log('✓ Sync Paths: answered yes, paths fixed to the current directory');
+        return this.rewriteCodeReplacerPaths(content, new Map(info.pairs.map(p => [p.from, p.to])));
+    }
+
     async start() {
         this.log('🚀 Background Clipboard Monitor Started');
+        if (this.syncPathMode) {
+            const startFg = this.getTerminalForegroundShell();
+            if (startFg) await this.applySyncRoot(startFg.cwd);
+        }
         this.log('   Current root: ' + this.currentRoot);
+        if (this.syncPathMode) {
+            this.log('   Sync Paths mode (-s) enabled');
+        }
         if (this.trackerShellPid) {
             this.log('   Initial shell PID: ' + this.trackerShellPid);
             if (this.trackerSessionId) {
@@ -1747,6 +2347,11 @@ monitor.start().catch(error => {
             console.log('🔁 Next-Diff mode enabled: after commands finish, only clipboard content different from the last will be processed.');
         }
         
+        if (this.syncPathMode) {
+            console.log('🧭 Sync Paths mode enabled (-s): header paths that differ from the current directory will be fixed after asking.');
+            console.log('   The question will appear directly in this terminal (answer y/n) every time a similar path is detected.');
+        }
+
         // Generate unique token for this background process
         const bgToken = `bg_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
         const processName = `clipwait-bg-${bgToken}`;
@@ -1837,6 +2442,7 @@ monitor.start().catch(error => {
         let pauseAfterMode = false;
         let pauseAfterAutoMode = false;
         let nextDiffMode = false;
+        let syncPathMode = false;
         let argProfile = null;
         
         // Parse arguments in any order, track explicit flags
@@ -1869,6 +2475,8 @@ monitor.start().catch(error => {
                 pauseAfterAutoMode = true;
                 explicitPauseAfterAuto = true;
                 explicitPauseChosen = true;
+            } else if (arg === '-s' || arg === '--s') {
+                syncPathMode = true;
             } else if (arg === '--next-diff') {
                 nextDiffMode = true;
                 explicitNextDiff = true;
@@ -1929,6 +2537,11 @@ monitor.start().catch(error => {
             console.log('🔁 Next-Diff mode enabled: after commands finish, only clipboard content different from the last will be processed.');
         }
         
+        if (syncPathMode) {
+            this.syncPathMode = true;
+            console.log('🧭 Sync Paths mode enabled (-s): header paths that differ from the current directory will be fixed after asking.');
+        }
+
         // If background mode is enabled and no profile specified, open manager
         if (this.bgMode && !argProfile) {
             await this.manageBackgroundProcesses();
