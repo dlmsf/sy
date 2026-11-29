@@ -5937,6 +5937,88 @@ async function extractUserRequestFromStruct(structFilePath, outputFileName = 're
 }
 
 // ============================================================
+//  DIRECT RUNNER: split a struct file into multiple parts.
+//
+//  Usage:
+//      node Struct.js split <structfile>
+//      node Struct.js split <size_in_k> <structfile>
+//
+//  Behavior:
+//      * Reads the struct file as UTF-8 text.
+//      * Splits it into parts using the SAME split engine the
+//        wizard uses (splitContentIntoParts) so the output is
+//        byte-for-byte consistent with the wizard's split flow.
+//      * Default target = 30k tokens per part.
+//      * A numeric argument right before the struct file lets
+//        you customize the target, expressed in THOUSANDS of
+//        tokens: 10 -> 10.000, 30 -> 30.000, 50 -> 50.000, ...
+//      * Parts are written to ./struct_parts/struct_part_N.txt
+//        (same layout as the wizard split). Part 1 is prepended
+//        with the multi-part notice so the AI knows how many
+//        parts to expect.
+//
+//  Purely additive: this does NOT touch the interactive flow,
+//  the wizard, the generate flow, or any save/load behavior.
+// ============================================================
+async function splitStructFile(structFilePath, tokensPerPart = 30000) {
+    let content;
+
+    try {
+        content = await fs.readFile(structFilePath, 'utf8');
+    } catch (err) {
+        console.error(`Error reading struct file "${structFilePath}": ${err.message}`);
+        process.exit(1);
+    }
+
+    // Normalize line endings so the FILE: header regex in the
+    // split engine always matches regardless of the writer's
+    // platform.
+    content = content.replace(/\r\n/g, '\n');
+
+    const parts = splitContentIntoParts(content, tokensPerPart);
+
+    const dirName = 'struct_parts';
+    try {
+        await fs.mkdir(dirName, { recursive: true });
+    } catch (err) {
+        console.error(`\nError creating directory "${dirName}": ${err.message}`);
+        process.exit(1);
+    }
+
+    // Remove any stale struct_part_N.txt files so leftover parts
+    // from a previous run with a different part count don't linger.
+    try {
+        const existing = await fs.readdir(dirName);
+        for (const f of existing) {
+            if (/^struct_part_\d+\.txt$/.test(f)) {
+                try { await fs.unlink(path.join(dirName, f)); } catch { /* ignore */ }
+            }
+        }
+    } catch { /* directory just created - nothing to clean */ }
+
+    // Write each part. Part 1 gets the multi-part notice prepended -
+    // exactly like the wizard's split flow does.
+    for (let i = 0; i < parts.length; i++) {
+        let partContent = parts[i].content;
+
+        if (i === 0) {
+            partContent = buildPartsNotice(parts.length) + partContent;
+        }
+
+        const partFileName = path.join(dirName, `struct_part_${i + 1}.txt`);
+        await fs.writeFile(partFileName, partContent, 'utf8');
+
+        const partTokens = estimateStructTokens(partContent);
+        console.log(
+            `  Part ${i + 1}/${parts.length}: ${partFileName} ` +
+            `(${formatNumber(partTokens)} tokens)`
+        );
+    }
+
+    console.log(`\nStruct split into ${parts.length} part(s) in: ${path.resolve(dirName)}`);
+}
+
+// ============================================================
 //  Main entry point
 // ============================================================
 async function main() {
@@ -5953,6 +6035,41 @@ async function main() {
                 process.exit(1);
             }
             await extractUserRequestFromStruct(args[1]);
+            return;
+        }
+
+        // `node Struct.js split [size] <structfile>` -> split a struct
+        // file into multiple parts.
+        //   - No size:    default = 30k tokens per part.
+        //   - With size:  the number is in THOUSANDS of tokens
+        //                 (10 = 10k, 30 = 30k, 50 = 50k, ...).
+        // Parts are written to ./struct_parts/struct_part_N.txt.
+        // Additive: does NOT touch the save/load flow below.
+        if (args[0] === 'split') {
+            let tokensPerPart = 30000;
+            let structFileArg = null;
+
+            if (args.length === 2) {
+                // struct split <structfile>  -> 30k default
+                structFileArg = args[1];
+            } else if (args.length === 3) {
+                // struct split <size_in_k> <structfile>
+                const sizeInK = parseInt(args[1], 10);
+                if (!Number.isFinite(sizeInK) || sizeInK <= 0) {
+                    console.error(`Invalid split size: "${args[1]}". Expected a positive number (e.g. 10, 30, 50).`);
+                    console.error('Usage: node Struct.js split <structfile>');
+                    console.error('   or: node Struct.js split <size_in_k> <structfile>');
+                    process.exit(1);
+                }
+                tokensPerPart = sizeInK * 1000;
+                structFileArg = args[2];
+            } else {
+                console.error('Usage: node Struct.js split <structfile>');
+                console.error('   or: node Struct.js split <size_in_k> <structfile>');
+                process.exit(1);
+            }
+
+            await splitStructFile(structFileArg, tokensPerPart);
             return;
         }
 
