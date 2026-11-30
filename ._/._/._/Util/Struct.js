@@ -56,7 +56,9 @@ function formatNumber(value) {
 //
 //  Resolves to:
 //    { type: 'save',   value: <string> }  when the user confirms
-//    { type: 'cancel' }                   when the user cancels
+//    { type: 'cancel', value: <string> }  when the user cancels
+//  The cancel result now also carries the current editor text so
+//  callers can persist it across invocations (P prompt flow).
 //
 //  Self-contained: manages raw mode itself and always restores
 //  the previous raw-mode state on exit.
@@ -87,6 +89,12 @@ function openTextEditor(initialText = '', titleText = 'USER REQUEST') {
         let col = lines[row].length;
         let scrollTop = 0;
         let hScroll = 0;
+
+        // When true, the editor is showing the "Clear all text?"
+        // confirmation prompt. While true, only Y / N / Esc / Ctrl+C
+        // are honoured; all other keys are ignored so nothing can be
+        // accidentally typed into the buffer while confirming.
+        let pendingClear = false;
 
         process.stdin.setRawMode(true);
         process.stdin.resume();
@@ -152,10 +160,15 @@ function openTextEditor(initialText = '', titleText = 'USER REQUEST') {
             }
 
             out.push(sep + CRLF);
-            out.push(
-                `${BOLD}↑↓←→ move  Home/End  PgUp/PgDn  Enter newline  ` +
-                `Backspace/Del  (paste supported)${RESET}`
-            );
+
+            if (pendingClear) {
+                out.push(`${YELLOW}${BOLD}>>> Clear ALL text?   Press Y to confirm,   N or Esc to cancel <<<${RESET}`);
+            } else {
+                out.push(
+                    `${BOLD}↑↓←→ move  Home/End  PgUp/PgDn  Enter newline  ` +
+                    `Backspace/Del  Ctrl+L clear  (paste supported)${RESET}`
+                );
+            }
 
             process.stdout.write(out.join(''));
 
@@ -173,7 +186,10 @@ function openTextEditor(initialText = '', titleText = 'USER REQUEST') {
         };
 
         const saveValue = () => cleanupAndResolve({ type: 'save', value: lines.join('\n') });
-        const cancel = () => cleanupAndResolve({ type: 'cancel' });
+        // Cancel now also carries the current editor text so callers
+        // can persist it across invocations (the P prompt flow uses
+        // this to keep the last typed prompt even after Ctrl+C).
+        const cancel = () => cleanupAndResolve({ type: 'cancel', value: lines.join('\n') });
 
         const onResize = () => { render(); };
 
@@ -202,11 +218,42 @@ function openTextEditor(initialText = '', titleText = 'USER REQUEST') {
         };
 
         const onData = (key) => {
+            // ----- Clear confirmation state takes precedence -----
+            // While the "Clear all text?" prompt is showing, only
+            // Y / N / Esc / Ctrl+C are honoured. Y wipes the buffer
+            // back to a single empty line; N / Esc dismiss the
+            // prompt; Ctrl+C still cancels the whole editor (the
+            // content is preserved via the cancel result value).
+            if (pendingClear) {
+                if (key === 'y' || key === 'Y') {
+                    lines = [''];
+                    row = 0;
+                    col = 0;
+                    scrollTop = 0;
+                    hScroll = 0;
+                    pendingClear = false;
+                    render();
+                    return;
+                }
+                if (key === 'n' || key === 'N' || key === '\x1b') {
+                    pendingClear = false;
+                    render();
+                    return;
+                }
+                if (key === '\x03') { cancel(); return; }
+                return;
+            }
+
             if (key === '\x03') { cancel(); return; }
             if (key === '\x18') { saveValue(); return; }
             if (key === '\x0f') { saveValue(); return; }
             if (key === '\x01') { col = 0; render(); return; }
             if (key === '\x05') { col = lines[row].length; render(); return; }
+
+            // Ctrl+L -> open the "Clear all text?" confirmation. The
+            // buffer is ONLY wiped when the user explicitly confirms
+            // with Y, so a stray key cannot erase typed work.
+            if (key === '\x0c') { pendingClear = true; render(); return; }
 
             if (key === '\x1b[A' || key === '\x1bOA') {
                 if (row > 0) row--;
@@ -3064,6 +3111,12 @@ async function interactiveMode(initialState = null) {
     let pendingWizardResume = null;
     let pendingPromptResume = null;
 
+    // The last USER REQUEST text typed via the P flow. Persists
+    // across P invocations within this interactive session so that
+    // cancelling (Ctrl+C) and re-opening the prompt editor shows the
+    // same content again, even if it was never saved/generated.
+    let lastPromptText = '';
+
     function getMaxEntries() {
         const terminalRows = process.stdout.rows || 24;
         const extraLines = parsedFiles.size > 0 ? 7 : 6;
@@ -3472,7 +3525,7 @@ async function interactiveMode(initialState = null) {
         let deepthinkCustomStrategy = ''; // string (only used when strategy === 'custom')
         let splitEnabled = false;         // bool (default: OFF)
         let splitMode = 'tokens';         // 'tokens' | 'parts' (default: tokens)
-        let splitTokensPerPart = 20000;   // int (default: 20000 tokens per part)
+        let splitTokensPerPart = 30000;   // int (default: 30000 tokens per part)
         let splitPartsCount = 5;          // int (default: 5 parts, only used when splitMode='parts')
         let saveName = '';                // string
 
@@ -3832,7 +3885,7 @@ async function interactiveMode(initialState = null) {
             } else if (currentRow === ROW.SPLIT_TOKENS) {
                 const est = estimatedStructTokens();
                 const parts = Math.max(1, Math.ceil(est / Math.max(1, splitTokensPerPart)));
-                console.log(`\n  ${BOLD}Target tokens per part${RESET} (default 20000). The last part may be`);
+                console.log(`\n  ${BOLD}Target tokens per part${RESET} (default 30000). The last part may be`);
                 console.log(`  smaller if the content finishes before the quota.`);
                 console.log(`  ${MAGENTA}Live estimate:${RESET} ~${parts} part(s) @ ~${formatNumber(splitTokensPerPart)} tokens each`);
                 console.log(`  ${MAGENTA}(actual count may vary slightly - it uses real FILE boundaries)${RESET}`);
@@ -4213,7 +4266,7 @@ async function interactiveMode(initialState = null) {
                     if (!splitEnabled) {
                         // Reset split sub-state when disabled.
                         splitMode = 'tokens';
-                        splitTokensPerPart = 20000;
+                        splitTokensPerPart = 30000;
                         splitPartsCount = 5;
                     }
 
@@ -4258,7 +4311,7 @@ async function interactiveMode(initialState = null) {
 
                     const parsed = parseCustomTokenBudget(res.value);
                     if (parsed === null) {
-                        console.log(`\n${RED}✗ Invalid value. Enter a positive whole number (e.g. 20000).${RESET}`);
+                        console.log(`\n${RED}✗ Invalid value. Enter a positive whole number (e.g. 30000).${RESET}`);
                         currentRow = ROW.SPLIT_TOKENS;
                         break;
                     }
@@ -4546,8 +4599,22 @@ async function interactiveMode(initialState = null) {
             }
         };
 
-        // Initial population of the visible list (auto-selects).
-        let visible = await recomputeVisible();
+        // Initial population of the visible list.
+        //
+        // The previous behaviour was to auto-select EVERY visible
+        // result at the default temperature - which meant a find
+        // immediately turned dozens of candidates into selected
+        // files. That is noisy and easy to get wrong.
+        //
+        // The new default is to select ONLY the FIRST (top-scoring)
+        // result of the search, so the user can review the list
+        // and add the rest themselves (Space / a) - or raise the
+        // temperature if they want the old auto-select-visible
+        // behaviour back.
+        let visible = scoredResults.filter(r => r.score >= temperatureToThreshold(temperature, MAX_TEMP));
+        if (visible.length > 0) {
+            await selectFile(visible[0].path);
+        }
 
         return new Promise(resolve => {
             const onFindKeypress = async (key) => {
@@ -4703,18 +4770,25 @@ async function interactiveMode(initialState = null) {
 
                     process.stdin.removeListener('data', onFindKeypress);
 
-                    // Open the robust multi-line editor for the request.
-                    // The editor manages raw mode itself and restores it
-                    // on exit, so no raw-mode toggling is needed here.
-                    const editResult = await openTextEditor('', 'USER REQUEST');
+                    // Open the robust multi-line editor for the request,
+                    // pre-filled with the last prompt (persists across
+                    // cancel / re-open within this session). The editor
+                    // manages raw mode itself and restores it on exit.
+                    const editResult = await openTextEditor(lastPromptText, 'USER REQUEST');
 
                     if (editResult.type === 'cancel') {
+                        // Persist whatever the user had typed so the
+                        // next P press shows it again.
+                        if (typeof editResult.value === 'string') {
+                            lastPromptText = editResult.value;
+                        }
                         process.stdin.on('data', onFindKeypress);
                         renderFind(visible);
                         return;
                     }
 
                     const userDemand = editResult.value;
+                    lastPromptText = userDemand;
 
                     if (!userDemand || userDemand.trim() === '') {
                         console.log(`\n${YELLOW}Empty request - cancelling.${RESET}`);
@@ -5560,6 +5634,15 @@ async function interactiveMode(initialState = null) {
             // tagged output, no parsing, no ref-only).
             //
             // This used to be the R key. Now it is the P key.
+            //
+            // The editor opens PRE-FILLED with `lastPromptText`, so:
+            //   * pressing P, typing a prompt, then Ctrl+C (cancel)
+            //     returns to the file browser with the typed text
+            //     preserved in `lastPromptText`, and
+            //   * pressing P again re-opens the editor with that same
+            //     text pre-loaded - nothing is silently lost.
+            // The editor also provides Ctrl+L (with a Y/N confirmation)
+            // for the user to explicitly clear the whole buffer.
             if (selectedFiles.size === 0) {
                 render();
                 return;
@@ -5569,15 +5652,22 @@ async function interactiveMode(initialState = null) {
 
             // Open the robust multi-line editor. It manages raw mode
             // itself and restores the previous state on exit.
-            const editResult = await openTextEditor('', 'USER REQUEST');
+            const editResult = await openTextEditor(lastPromptText, 'USER REQUEST');
 
             if (editResult.type === 'cancel') {
+                // Persist the current editor text so a later P press
+                // shows the same content again, even though the user
+                // cancelled instead of saving.
+                if (typeof editResult.value === 'string') {
+                    lastPromptText = editResult.value;
+                }
                 process.stdin.on('data', onKeypress);
                 render();
                 return;
             }
 
             const userDemand = editResult.value;
+            lastPromptText = userDemand;
 
             if (!userDemand || userDemand.trim() === '') {
                 console.log(`\n${YELLOW}Empty request - cancelling.${RESET}`);
@@ -5704,6 +5794,13 @@ async function interactiveMode(initialState = null) {
     //  is untouched when no initialState is provided.
     // ========================================================
     if (initialState) {
+        // Persist any previously-typed prompt so pressing P right
+        // after a resume (or after loading a struct file) re-opens
+        // the editor pre-filled with the saved request text.
+        if (typeof initialState.userDemand === 'string' && initialState.userDemand) {
+            lastPromptText = initialState.userDemand;
+        }
+
         if (Array.isArray(initialState.files)) {
             for (const filePath of initialState.files) {
                 try {
@@ -5787,17 +5884,16 @@ async function interactiveMode(initialState = null) {
     // last prompt text. Cancelling returns to the browser; saving
     // regenerates with the edited prompt using the same defaults.
     if (initialState && initialState.promptFlow && initialState.promptFlow.enabled) {
-        const lastPrompt = typeof initialState.userDemand === 'string'
-            ? initialState.userDemand
-            : (typeof initialState.promptFlow.lastPrompt === 'string'
-                ? initialState.promptFlow.lastPrompt
-                : '');
-
         pendingPromptResume = null;
 
-        const editResult = await openTextEditor(lastPrompt, 'USER REQUEST');
+        const editResult = await openTextEditor(lastPromptText, 'USER REQUEST');
 
         if (editResult.type === 'cancel') {
+            // Persist the current editor text so a later P press shows
+            // the same content again, even after a cancel.
+            if (typeof editResult.value === 'string') {
+                lastPromptText = editResult.value;
+            }
             process.stdin.setRawMode(true);
             process.stdin.resume();
             process.stdin.on('data', onKeypress);
@@ -5806,6 +5902,7 @@ async function interactiveMode(initialState = null) {
         }
 
         const userDemand = editResult.value;
+        lastPromptText = userDemand;
 
         if (!userDemand || userDemand.trim() === '') {
             process.stdin.setRawMode(true);

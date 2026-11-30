@@ -331,6 +331,51 @@ async function extractHeaderFile(text) {
 }
 
 // ----------------------------------------------------------------------
+// Detect a path written on the line directly above a code fence (outside
+// the fence). Fixes "._/" mangled into "./" and returns an existing file
+// path, or null. The path line is outside the fence, so it is never part
+// of the code that gets written.
+// ----------------------------------------------------------------------
+async function extractPathAboveFence(precedingText) {
+  if (!precedingText) return null;
+  const lines = precedingText.split('\n');
+  // The last element is the text on the fence's own line before the ```
+  if (lines.length < 2) return null;
+  if (lines[lines.length - 1].trim() !== '') return null;
+  lines.pop();
+
+  let raw = lines[lines.length - 1].replace(/\r$/, '');
+  raw = raw.replace(/[*`'"]/g, '');
+  raw = raw.replace(/^[#>\-\s]+/, '');
+  raw = raw.replace(/^(?:file(?:name)?|path)\s*:\s*/i, '');
+  raw = raw.replace(/:\s*$/, '').trim();
+  if (!raw || /\s/.test(raw)) return null;
+  if (!/\//.test(raw) && !/\.[a-zA-Z0-9]+$/.test(raw)) return null;
+
+  const candidates = [];
+  if (raw.startsWith('/')) {
+    // A lone "." segment in an absolute path is really "._"
+    candidates.push(
+      raw.split('/').map((seg, idx) => (idx > 0 && seg === '.' ? '._' : seg)).join('/')
+    );
+  }
+  candidates.push(raw);
+  if (!path.isAbsolute(raw)) {
+    candidates.push(path.resolve(process.cwd(), raw));
+  }
+
+  for (const c of candidates) {
+    try {
+      const st = await fs.stat(c);
+      if (st.isFile()) return c;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+// ----------------------------------------------------------------------
 // Simple CLI prompt
 // ----------------------------------------------------------------------
 async function askQuestion(query) {
@@ -405,6 +450,16 @@ async function main() {
       blocks.push({ language: '', code: text.replace(/\n$/, ''), precedingText: '' });
     }
   }
+  if (!forceAll) {
+    for (const block of blocks) {
+      if (block.directFile) continue;
+      const above = await extractPathAboveFence(block.precedingText);
+      if (above) {
+        block.directFile = above;
+        console.log(`Path found above code fence: ${above}`);
+      }
+    }
+  }
   console.log(`Found ${blocks.length} code block(s).`);
 
   console.log('Scanning files in current directory (recursively)...');
@@ -430,7 +485,18 @@ async function main() {
   console.log('Matching code blocks to files (content similarity)...');
   const matches = [];
   for (const block of blocks) {
-    const file = block.directFile || await findMatchingFile(block, allFiles, fileContents);
+    let file = block.directFile;
+    if (file && !forceAll) {
+      const ans = await askQuestion(
+        `\nPath found: ${path.relative(cwd, file)}\nPress Enter to use it, or type "i" to ignore it and search for a similar file: `
+      );
+      if (ans.trim().toLowerCase() === 'i') {
+        file = null;
+      }
+    }
+    if (!file) {
+      file = await findMatchingFile(block, allFiles, fileContents);
+    }
     matches.push({ block, file });
     const lang = block.language || detectLanguageFromCode(block.code) || 'unknown';
     const rel = file ? path.relative(cwd, file) : 'NOT FOUND';
