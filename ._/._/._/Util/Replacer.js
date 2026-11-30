@@ -289,6 +289,48 @@ async function findMatchingFile(block, allFiles, fileContents) {
 }
 
 // ----------------------------------------------------------------------
+// Detect a "FILE: /path" header on the first line (no code fences case).
+// Fixes paths where "._/" was mangled into "./" and resolves the file
+// directly, without similarity search.
+// ----------------------------------------------------------------------
+async function extractHeaderFile(text) {
+  const lines = text.split('\n');
+  let i = 0;
+  while (i < lines.length && (lines[i].trim() === '' || /^\s*[=-]{3,}\s*$/.test(lines[i]))) i++;
+  if (i >= lines.length) return null;
+
+  const m = /^\s*FILE:\s*(\S.*?)\s*$/.exec(lines[i]);
+  if (!m) return null;
+
+  const rawPath = m[1].replace(/^['"`]|['"`]$/g, '');
+  const candidates = [];
+  if (rawPath.startsWith('/')) {
+    // A lone "." segment in an absolute path is really "._"
+    candidates.push(
+      rawPath.split('/').map((seg, idx) => (idx > 0 && seg === '.' ? '._' : seg)).join('/')
+    );
+  }
+  candidates.push(rawPath);
+
+  let file = null;
+  for (const c of candidates) {
+    try {
+      await fs.access(c);
+      file = c;
+      break;
+    } catch {
+      // try next candidate
+    }
+  }
+  if (!file) return null;
+
+  let start = i + 1;
+  if (start < lines.length && /^\s*[=-]{3,}\s*$/.test(lines[start])) start++;
+  const code = lines.slice(start).join('\n').replace(/\n$/, '');
+  return { file, code };
+}
+
+// ----------------------------------------------------------------------
 // Simple CLI prompt
 // ----------------------------------------------------------------------
 async function askQuestion(query) {
@@ -355,7 +397,13 @@ async function main() {
   const blocks = extractCodeBlocks(text);
   if (blocks.length === 0) {
     console.log('No fenced code blocks found. Treating entire file as a single code block.');
-    blocks.push({ language: '', code: text.replace(/\n$/, ''), precedingText: '' });
+    const header = await extractHeaderFile(text);
+    if (header) {
+      console.log(`FILE header found, using path directly: ${header.file}`);
+      blocks.push({ language: '', code: header.code, precedingText: '', directFile: header.file });
+    } else {
+      blocks.push({ language: '', code: text.replace(/\n$/, ''), precedingText: '' });
+    }
   }
   console.log(`Found ${blocks.length} code block(s).`);
 
@@ -382,7 +430,7 @@ async function main() {
   console.log('Matching code blocks to files (content similarity)...');
   const matches = [];
   for (const block of blocks) {
-    const file = await findMatchingFile(block, allFiles, fileContents);
+    const file = block.directFile || await findMatchingFile(block, allFiles, fileContents);
     matches.push({ block, file });
     const lang = block.language || detectLanguageFromCode(block.code) || 'unknown';
     const rel = file ? path.relative(cwd, file) : 'NOT FOUND';

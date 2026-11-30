@@ -5937,6 +5937,159 @@ async function extractUserRequestFromStruct(structFilePath, outputFileName = 're
 }
 
 // ============================================================
+//  DIRECT RUNNER: detect a struct-generated file by CONTENT.
+//
+//  A file is considered a struct file if it contains at least
+//  one of the structural markers that `generateStruct` always
+//  emits:
+//    * a 50-char "=" rule around a "FILE: <path>" header
+//    * the "USER REQUEST: " label
+//    * an "OUTPUT FORMAT: " label
+//
+//  This makes detection name-independent: struct.txt, a renamed
+//  copy, or ANY file that contains struct-generated content is
+//  recognized regardless of its path. Never throws - unreadable
+//  or missing files simply return false.
+//
+//  Purely additive: read-only helper. Does NOT touch any existing
+//  behavior anywhere.
+// ============================================================
+async function isStructGeneratedFile(filePath) {
+    let content;
+    try {
+        content = await fs.readFile(filePath, 'utf8');
+    } catch {
+        return false;
+    }
+
+    // Fast reject on obviously unrelated files.
+    if (
+        !content.includes('USER REQUEST: ') &&
+        !content.includes('OUTPUT FORMAT: ') &&
+        !/^={50}\nFILE: /m.test(content)
+    ) {
+        return false;
+    }
+
+    return (
+        /^={50}\nFILE: .+\n={50}$/m.test(content) ||
+        content.includes('USER REQUEST: ') ||
+        content.includes('OUTPUT FORMAT: ')
+    );
+}
+
+// ============================================================
+//  DIRECT RUNNER: rebuild a session state from a struct file.
+//
+//  Usage (from main):
+//      node Struct.js <structfile>
+//
+//  Extracts:
+//    * the list of files referenced by "FILE: " headers
+//    * the USER REQUEST text (same extraction the `extract`
+//      command uses)
+//    * the reference-only file list
+//    * the output format
+//
+//  Returns an object shaped exactly like a state produced by
+//  the interactive flow, so it can be fed straight into
+//  interactiveMode(initialState) - mirroring what `last` does
+//  for a save flow: the FILE: paths are pre-selected and the
+//  USER REQUEST is pre-filled in the multi-line prompt editor.
+//
+//  Purely additive: read-only helper. Does NOT touch any
+//  existing behavior anywhere.
+// ============================================================
+async function extractStateFromStruct(structFilePath) {
+    let content;
+
+    try {
+        content = await fs.readFile(structFilePath, 'utf8');
+    } catch (err) {
+        throw new Error(`Error reading struct file "${structFilePath}": ${err.message}`);
+    }
+
+    // Normalize line endings so the section markers always match
+    // regardless of the platform the struct was written on.
+    content = content.replace(/\r\n/g, '\n');
+
+    // ----- FILE: headers (the per-file blocks inside the struct) -----
+    const fileHeaderRegex = /^={50}\nFILE: (.+)\n={50}$/gm;
+    const files = [];
+    const seenFiles = new Set();
+    let m;
+    while ((m = fileHeaderRegex.exec(content)) !== null) {
+        const p = m[1].trim();
+        if (!p) continue;
+        if (seenFiles.has(p)) continue;
+        seenFiles.add(p);
+        files.push(p);
+    }
+
+    // ----- USER REQUEST text (identical to `extract`) -----
+    let userDemand = '';
+    const marker = 'USER REQUEST: ';
+    const markerIdx = content.indexOf(marker);
+    if (markerIdx !== -1) {
+        const afterMarker = content.slice(markerIdx + marker.length);
+        const endMatch = afterMarker.match(/\n[-#!*=]{50,}/);
+        let request = endMatch ? afterMarker.slice(0, endMatch.index) : afterMarker;
+        request = request.replace(/\s+$/, '');
+        userDemand = request;
+    }
+
+    // ----- Reference-only files -----
+    const referenceOnly = [];
+    const refRegex = /^\s*REFERENCE ONLY: (.+)$/gm;
+    let r;
+    while ((r = refRegex.exec(content)) !== null) {
+        const p = r[1].trim();
+        if (p && seenFiles.has(p)) referenceOnly.push(p);
+    }
+
+    // ----- Output format -----
+    let outputFormat = 'tagged';
+    if (/OUTPUT FORMAT: FULL CODE ONLY/.test(content)) {
+        outputFormat = 'codeonly';
+    } else if (/OUTPUT FORMAT: BOTH FULL FILES AND TAGGED/.test(content)) {
+        outputFormat = 'both';
+    } else if (/OUTPUT FORMAT: FULL FILES/.test(content)) {
+        outputFormat = 'full';
+    } else if (/OUTPUT FORMAT: TAGGED REPLACEMENTS/.test(content)) {
+        outputFormat = 'tagged';
+    }
+
+    // Build a state object compatible with interactiveMode().
+    const state = {
+        version: 1,
+        files,
+        includeInstructions: true,
+        userDemand,
+        outputFormat,
+        parsed: {},
+        referenceOnly,
+        deepthinkInstruction: false,
+        deepthinkBudget: 4000,
+        deepthinkStrategy: 'auto',
+        deepthinkCustomStrategy: '',
+        splitEnabled: false,
+        splitMode: 'tokens',
+        splitTokensPerPart: 20000,
+        splitPartsCount: 5,
+    };
+
+    // When a USER REQUEST was found, reopen the multi-line prompt
+    // editor pre-filled with it - exactly like `last` does for a
+    // P (generate with request) flow. Cancelling the editor drops
+    // into the browser with the FILE: paths still selected.
+    if (userDemand) {
+        state.promptFlow = { enabled: true, lastPrompt: userDemand };
+    }
+
+    return state;
+}
+
+// ============================================================
 //  DIRECT RUNNER: split a struct file into multiple parts.
 //
 //  Usage:
@@ -6086,6 +6239,36 @@ async function main() {
             }
             await interactiveMode(lastState);
             return;
+        }
+
+        // `node Struct.js <structfile>` -> detect a struct-generated
+        // file (struct.txt or ANY file whose content looks like a
+        // struct produced by this tool), rebuild a session state from
+        // it, and open the interactive browser with the FILE: paths
+        // pre-selected and the USER REQUEST pre-filled in the multi-
+        // line prompt editor - the same way `extract` returns the
+        // request, but inside the interactive flow.
+        //
+        // Purely additive: falls through unchanged when the arg is
+        // not a struct file. In particular, a regular save name
+        // stored in /tmp is NOT a file in cwd, so `fs.stat(args[0])`
+        // fails here and execution continues to the save-name flow
+        // below with the exact same behavior as before.
+        try {
+            const argStat = await fs.stat(args[0]);
+            if (argStat.isFile() && await isStructGeneratedFile(args[0])) {
+                const structState = await extractStateFromStruct(args[0]);
+
+                if (structState.files.length === 0 && !structState.userDemand) {
+                    console.error('Struct file has no FILE: headers and no USER REQUEST.');
+                    process.exit(1);
+                }
+
+                await interactiveMode(structState);
+                return;
+            }
+        } catch {
+            // Not a readable file in cwd (likely a save name) - fall through.
         }
 
         const saveName = args[0];
