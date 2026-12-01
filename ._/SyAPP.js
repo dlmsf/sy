@@ -27027,8 +27027,114 @@ function levenshteinDistance(str1, str2) {
     this._mediaFresh = () => ({
       status: 'idle', progress: null, bytes: 0, total: 0, error: null, file: null,
       pix: null, frames: null, duration: 0, sizeKey: null, busy: false,
-      playing: false, posMs: 0, startedAt: 0, initPlay: false, decodeProgress: 0
+      playing: false, frameIdx: 0, frameAt: 0, frameDelay: 1500, ended: false,
+      initPlay: false, decodeProgress: 0, source: null
     });
+
+    // Widget state bound to its source: a different source gets a fresh state
+    // (an in-flight load of the old source keeps writing to the old object).
+    this._mediaState = (id, sk, source) => {
+      let st = this.Storages.Get(id, sk);
+      if (st && st.source !== source) {
+        st.playing = false;
+        if (this._mediaTickers.has(sk)) {
+          clearInterval(this._mediaTickers.get(sk));
+          this._mediaTickers.delete(sk);
+        }
+        st = null;
+      }
+      if (!st) {
+        st = this._mediaFresh();
+        st.source = source;
+        this.Storages.Set(id, sk, st);
+      }
+      return st;
+    };
+
+    // Cleans a pasted / dragged-and-dropped link or path.
+    this._mediaCleanInput = (value) => {
+      let v = String(value == null ? '' : value).trim();
+      const quoted = v.length > 1 && (v[0] === '"' || v[0] === "'") && v[v.length - 1] === v[0];
+      if (quoted) v = v.slice(1, -1).trim();
+      else if (os.platform() !== 'win32' && !/^[a-z]+:\/\//i.test(v)) v = v.replace(/\\(.)/g, '$1');
+      return v;
+    };
+
+    this._mediaApplySource = (id, sk, value) => {
+      const v = this._mediaCleanInput(value);
+      if (!v) return false;
+      this.Storages.Set(id, `${sk}_source`, v);
+      this.Storages.Set(id, `${sk}_cfgopen`, false);
+      this.Storages.Delete(id, `field_${sk}_input`);
+      return true;
+    };
+
+    // Optional self configuration ({ config: true }). Handles its props and
+    // applies the user-selected source over the one given in code.
+    this._mediaPrepareConfig = (id, sk, c) => {
+      if (c.config !== true) return null;
+      const curProps = this.Builds.get(id).Session.ActualProps || {};
+      const P = { toggle: `${sk}_cfgtoggle`, reset: `${sk}_cfgreset` };
+      const picker = `${sk}_picker`;
+      // Consumed here so a clicked file is applied on this same render.
+      const pickProp = `fileBrowser_${picker}_select`;
+
+      if (curProps[P.toggle]) {
+        delete curProps[P.toggle];
+        this.Storages.Set(id, `${sk}_cfgopen`, this.Storages.Get(id, `${sk}_cfgopen`) !== true);
+      }
+      if (curProps[pickProp]) {
+        const picked = curProps[pickProp];
+        delete curProps[pickProp];
+        // A real file path is used exactly as it is (no input cleaning).
+        this.Storages.Set(id, `${sk}_source`, picked);
+        this.Storages.Set(id, `${sk}_cfgopen`, false);
+      }
+      if (curProps[P.reset]) {
+        delete curProps[P.reset];
+        this.Storages.Delete(id, `${sk}_source`);
+        this.Storages.Delete(id, `field_${sk}_input`);
+        this.Storages.Set(id, `${sk}_cfgopen`, false);
+      }
+
+      const override = this.Storages.Get(id, `${sk}_source`);
+      if (override) c.source = override;
+      return {
+        P, picker, sk,
+        overridden: !!override,
+        open: this.Storages.Get(id, `${sk}_cfgopen`) === true
+      };
+    };
+
+    this._mediaConfigPanel = async (id, kind, c, ui) => {
+      const width = Math.max(20, (stdout.columns || 80) - 14);
+      this.Button(id, {
+        name: ColorText.dim(c.source
+          ? `source: ${_fit(c.source, width)}`
+          : `No ${kind} yet: paste a link/path or browse a file`)
+      });
+      this.Field(id, `${ui.sk}_input`, {
+        label: '🔗 Link / path',
+        initialValue: '',
+        onChange: (value) => {
+          if (this._mediaApplySource(id, ui.sk, value)) setImmediate(() => this._mediaRedraw());
+        }
+      });
+      const ext = kind === 'image'
+        ? /\.(png|jpe?g|gif|bmp|webp|tiff?|avif)$/i
+        : /\.(mp4|mkv|webm|mov|avi|m4v|flv|wmv|mpe?g|3gp|ogv|gif)$/i;
+      await this.File(id, {
+        name: ui.picker,
+        multiple: false,
+        startPath: c.startPath || process.cwd(),
+        displayName: `Browse ${kind}`,
+        filter: (p, isDir) => isDir || ext.test(p)
+      });
+      const row = [];
+      if (ui.overridden) row.push({ name: '↺ Default source', props: { [ui.P.reset]: 1 } });
+      if (c.source) row.push({ name: '✕ Close', props: { [ui.P.toggle]: 1 } });
+      if (row.length > 0) this.Buttons(id, row);
+    };
 
     this._mediaNormalize = (src, cfg) => {
       let c = {};
@@ -27285,23 +27391,49 @@ function levenshteinDistance(str1, str2) {
       throw new Error('Cannot decode image (install ffmpeg or ImageMagick; PNG works natively)');
     };
 
+    // Duration (seconds) for files whose header has none: reads the packets.
+    this._mediaScanDuration = (file) => new Promise((resolve) => {
+      let p, tm = null, done = false, tail = '', last = 0;
+      const fin = () => { if (!done) { done = true; if (tm) clearTimeout(tm); resolve(last); } };
+      try {
+        p = spawn('ffmpeg', ['-hide_banner', '-i', file, '-map', '0:v:0', '-c', 'copy', '-f', 'null', '-'],
+          { stdio: ['ignore', 'ignore', 'pipe'] });
+      } catch (_) { return resolve(0); }
+      tm = setTimeout(() => { try { p.kill('SIGKILL'); } catch (_) {} fin(); }, 20000);
+      p.stderr.on('data', (d) => {
+        tail = (tail + d.toString()).slice(-4000);
+        const all = tail.match(/time=\s*\d+:\d+:\d+(?:\.\d+)?/g);
+        if (all) {
+          const m = all[all.length - 1].match(/(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          last = (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]);
+        }
+      });
+      p.on('error', fin);
+      p.on('close', fin);
+    });
+
     // Video → N evenly spaced frames, each pre-rendered into terminal lines.
     this._mediaLoadFrames = async (st, c, redraw) => {
       const info = this._mediaProbe(st.file);
       if (!info || !info.width) throw new Error('ffmpeg is required to read videos');
       const n = Math.max(2, Math.min(12, parseInt(c.frames, 10) || 5));
-      const dur = info.duration || 0;
+      const dur = info.duration || await this._mediaScanDuration(st.file);
       const { w, h } = this._mediaFit(info.width, info.height, c);
       const frames = [];
       for (let i = 0; i < n; i++) {
         st.decodeProgress = i / n; redraw();
-        const t = dur ? dur * (i + 0.5) / n : 0;
-        const d = await this._mediaFfmpegFrame(st.file, w, h, t);
+        // Unknown duration: sample one second apart instead of repeating second 0.
+        const t = dur ? dur * (i + 0.5) / n : i;
+        let d = await this._mediaFfmpegFrame(st.file, w, h, t);
+        // Seeking close to the end can return nothing: try a bit earlier.
+        if (!d && dur) d = await this._mediaFfmpegFrame(st.file, w, h, Math.max(0, t - dur / (2 * n)));
+        if (!d && frames.length > 0) break;
+        if (!d) d = await this._mediaFfmpegFrame(st.file, w, h, 0);
         if (!d) throw new Error(`Could not extract frame ${i + 1}/${n}`);
         frames.push({ w, h, lines: this._mediaLines({ w, h, data: d }, c) });
       }
       st.frames = frames;
-      st.duration = dur || n * 2;
+      st.duration = dur || frames.length;
     };
 
     // RGB24 pixels → terminal lines (two pixels per cell via ▀).
@@ -27340,7 +27472,7 @@ function levenshteinDistance(str1, str2) {
         st.error = null;
         if (kind === 'video' && !st.initPlay) {
           st.initPlay = true;
-          if (c.autoplay !== false) { st.playing = true; st.startedAt = Date.now(); st.posMs = 0; }
+          if (c.autoplay === true) { st.playing = true; st.frameAt = Date.now(); }
         }
       } catch (e) {
         if (!st.pix && !st.frames) {
@@ -27354,11 +27486,19 @@ function levenshteinDistance(str1, str2) {
       }
     };
 
-    this._mediaVideoPos = (st) => {
-      const dur = (st.duration || 0) * 1000;
-      if (!dur) return 0;
-      const t = st.posMs + (st.playing ? Date.now() - st.startedAt : 0);
-      return t % dur;
+    // Moves at most ONE frame per render, so no frame is skipped. After the
+    // last frame has been shown for its full delay, playback stops.
+    this._mediaAdvance = (st) => {
+      if (!st.playing) return;
+      const now = Date.now();
+      if (now - st.frameAt < st.frameDelay) return;
+      if (st.frameIdx < st.frames.length - 1) {
+        st.frameIdx++;
+        st.frameAt = now;
+      } else {
+        st.playing = false;
+        st.ended = true;
+      }
     };
 
     this._mediaTickers = new Map();
@@ -27374,8 +27514,8 @@ function levenshteinDistance(str1, str2) {
       if (!has) {
         const tm = setInterval(() => {
           if (!st.playing) { clearInterval(tm); this._mediaTickers.delete(key); return; }
-          this._mediaRedraw();
-        }, 500);
+          if (Date.now() - st.frameAt >= st.frameDelay) this._mediaRedraw();
+        }, 250);
         if (tm.unref) tm.unref();
         this._mediaTickers.set(key, tm);
       }
@@ -27410,8 +27550,9 @@ function levenshteinDistance(str1, str2) {
      * Display an image using the terminal's pixels and colors.
      * @param {string} id - User/build ID
      * @param {string|Object} source - URL/path, or config object with url/path/src/file
-     * @param {Object} [config] - { name, width, height (cells), alt, colorMode: 'truecolor'|'256', onError(err), caption }
-     * @returns {Promise<Object|null>} Widget state
+     * @param {Object} [config] - { name, width, height (cells), alt, colorMode: 'truecolor'|'256', onError(err), caption,
+     *                              config (true = ⚙ self config: file browser + paste link/path), startPath }
+     * @returns {Promise<Object|null>} Widget state (state.source is the source in use)
      */
     this.Image = async (id, source = '', config = {}) => {
       if (!this.Builds.has(id)) {
@@ -27420,14 +27561,15 @@ function levenshteinDistance(str1, str2) {
       }
       const c = this._mediaNormalize(source, config);
       const sk = `image_${c.name}`;
-      let st = this.Storages.Get(id, sk);
-      if (!st) { st = this._mediaFresh(); this.Storages.Set(id, sk, st); }
+      const ui = this._mediaPrepareConfig(id, sk, c);
+      const st = this._mediaState(id, sk, c.source);
       const curProps = this.Builds.get(id).Session.ActualProps || {};
       const retryProp = `${sk}_retry`;
-      if (curProps[retryProp]) { delete curProps[retryProp]; Object.assign(st, this._mediaFresh()); }
+      if (curProps[retryProp]) { delete curProps[retryProp]; Object.assign(st, this._mediaFresh(), { source: c.source }); }
 
       if (!c.source) {
-        this.Button(id, { name: ColorText.red('⚠ 🖼 No image source provided') });
+        if (ui) await this._mediaConfigPanel(id, 'image', c, ui);
+        else this.Button(id, { name: ColorText.red('⚠ 🖼 No image source provided') });
         return st;
       }
 
@@ -27437,24 +27579,31 @@ function levenshteinDistance(str1, str2) {
         this._mediaRun('image', c, st);
       }
 
-      if (this._mediaRenderStatus(id, 'image', c, st, retryProp)) return st;
-      if (st.status === 'ready' && st.pix) {
-        for (const line of st.pix.lines) this.Button(id, { name: line });
-        if (c.caption) this.Button(id, { name: ColorText.dim(String(c.caption)) });
-      } else if (st.status === 'idle') {
-        this.Button(id, { name: ColorText.cyan('⏳ Loading 🖼 …') });
+      if (!this._mediaRenderStatus(id, 'image', c, st, retryProp)) {
+        if (st.status === 'ready' && st.pix) {
+          for (const line of st.pix.lines) this.Button(id, { name: line });
+          if (c.caption) this.Button(id, { name: ColorText.dim(String(c.caption)) });
+        } else if (st.status === 'idle') {
+          this.Button(id, { name: ColorText.cyan('⏳ Loading 🖼 …') });
+        }
+      }
+      if (ui) {
+        this.Button(id, { name: ' ⚙ ', props: { [ui.P.toggle]: 1 } });
+        if (ui.open) await this._mediaConfigPanel(id, 'image', c, ui);
       }
       return st;
     };
 
     /**
      * Display a video as a very slow animation of a few frames (default 5)
-     * spread across its duration, looping forever, with play/stop and time.
-     * Requires ffmpeg.
+     * spread across its duration. Starts stopped; Play runs to the last frame
+     * and stops. Requires ffmpeg.
      * @param {string} id - User/build ID
      * @param {string|Object} source - URL/path, or config object with url/path/src/file
-     * @param {Object} [config] - { name, width, height, alt, frames (2-12, default 5), autoplay (default true), colorMode, onError(err), caption }
-     * @returns {Promise<Object|null>} Widget state
+     * @param {Object} [config] - { name, width, height, alt, frames (2-12, default 5), frameDelay (ms per frame,
+     *                              default 1500, min 500), autoplay (default false), colorMode, onError(err), caption,
+     *                              config (true = ⚙ self config: file browser + paste link/path), startPath }
+     * @returns {Promise<Object|null>} Widget state (state.source is the source in use)
      */
     this.Video = async (id, source = '', config = {}) => {
       if (!this.Builds.has(id)) {
@@ -27463,35 +27612,45 @@ function levenshteinDistance(str1, str2) {
       }
       const c = this._mediaNormalize(source, config);
       const sk = `video_${c.name}`;
-      let st = this.Storages.Get(id, sk);
-      if (!st) { st = this._mediaFresh(); this.Storages.Set(id, sk, st); }
+      const ui = this._mediaPrepareConfig(id, sk, c);
+      const st = this._mediaState(id, sk, c.source);
+      st.frameDelay = Math.max(500, parseInt(c.frameDelay, 10) || 1500);
       const curProps = this.Builds.get(id).Session.ActualProps || {};
       const P = {
         retry: `${sk}_retry`, toggle: `${sk}_toggle`, restart: `${sk}_restart`,
         prev: `${sk}_prev`, next: `${sk}_next`
       };
-      if (curProps[P.retry]) { delete curProps[P.retry]; Object.assign(st, this._mediaFresh()); }
+      if (curProps[P.retry]) { delete curProps[P.retry]; Object.assign(st, this._mediaFresh(), { source: c.source, frameDelay: st.frameDelay }); }
 
       if (!c.source) {
-        this.Button(id, { name: ColorText.red('⚠ 🎞 No video source provided') });
+        if (ui) await this._mediaConfigPanel(id, 'video', c, ui);
+        else this.Button(id, { name: ColorText.red('⚠ 🎞 No video source provided') });
         return st;
       }
 
       if (st.status === 'ready' && st.frames) {
-        const n = st.frames.length, durMs = st.duration * 1000;
+        const n = st.frames.length;
+        st.frameIdx = Math.min(st.frameIdx, n - 1);
         const stepTo = (dir) => {
-          const idx = Math.min(n - 1, Math.floor(this._mediaVideoPos(st) / durMs * n));
           st.playing = false;
-          st.posMs = (((idx + dir) % n + n) % n) * durMs / n;
+          st.ended = false;
+          st.frameIdx = (st.frameIdx + dir + n) % n;
         };
         if (curProps[P.toggle]) {
           delete curProps[P.toggle];
-          if (st.playing) { st.posMs = this._mediaVideoPos(st); st.playing = false; }
-          else { st.startedAt = Date.now(); st.playing = true; }
+          if (st.playing) {
+            st.playing = false;
+          } else {
+            if (st.ended || st.frameIdx >= n - 1) st.frameIdx = 0;
+            st.ended = false;
+            st.playing = true;
+            st.frameAt = Date.now();
+          }
         }
-        if (curProps[P.restart]) { delete curProps[P.restart]; st.posMs = 0; st.startedAt = Date.now(); }
+        if (curProps[P.restart]) { delete curProps[P.restart]; st.frameIdx = 0; st.ended = false; st.frameAt = Date.now(); }
         if (curProps[P.prev]) { delete curProps[P.prev]; stepTo(-1); }
         if (curProps[P.next]) { delete curProps[P.next]; stepTo(1); }
+        this._mediaAdvance(st);
       }
 
       const sizeKey = `${stdout.columns || 80}x${stdout.rows || 24}|${c.width || ''}x${c.height || ''}`;
@@ -27500,28 +27659,40 @@ function levenshteinDistance(str1, str2) {
         this._mediaRun('video', c, st);
       }
 
-      if (this._mediaRenderStatus(id, 'video', c, st, P.retry)) return st;
+      const cog = ui ? { name: ' ⚙ ', props: { [ui.P.toggle]: 1 } } : null;
+      let cogShown = false;
 
-      if (st.status === 'ready' && st.frames) {
-        const n = st.frames.length, durMs = st.duration * 1000;
-        const pos = this._mediaVideoPos(st);
-        const idx = Math.min(n - 1, Math.floor(pos / durMs * n));
-        for (const line of st.frames[idx].lines) this.Button(id, { name: line });
-        this.Button(id, {
-          name: `${st.playing ? ColorText.green('▶') : ColorText.yellow('⏸')} ` +
-            `${this._mediaFmtTime(pos)} / ${this._mediaFmtTime(durMs)}  ` +
-            `[${this._mediaBar(pos / durMs, 24)}]  ` + ColorText.dim(`frame ${idx + 1}/${n}`)
-        });
-        this.Buttons(id, [
-          { name: st.playing ? ColorText.brightYellow('⏸ Stop') : ColorText.brightGreen('▶ Play'), props: { [P.toggle]: 1 } },
-          { name: '⏮ Restart', props: { [P.restart]: 1 } },
-          { name: '◀ Frame', props: { [P.prev]: 1 } },
-          { name: 'Frame ▶', props: { [P.next]: 1 } }
-        ]);
-        if (c.caption) this.Button(id, { name: ColorText.dim(String(c.caption)) });
-        this._mediaEnsureTicker(sk, st);
-      } else if (st.status === 'idle') {
-        this.Button(id, { name: ColorText.cyan('⏳ Loading 🎞 …') });
+      if (!this._mediaRenderStatus(id, 'video', c, st, P.retry)) {
+        if (st.status === 'ready' && st.frames) {
+          const n = st.frames.length, durMs = st.duration * 1000;
+          const idx = Math.min(st.frameIdx, n - 1);
+          const ratio = st.ended ? 1 : idx / n;
+          for (const line of st.frames[idx].lines) this.Button(id, { name: line });
+
+          const barLen = Math.max(8, Math.min(st.frames[idx].w - 24, (stdout.columns || 80) - 28));
+          const knob = Math.min(barLen - 1, Math.round(ratio * (barLen - 1)));
+          this.Button(id, {
+            name: `${'━'.repeat(knob)}●${'─'.repeat(barLen - 1 - knob)}  ` +
+              `${this._mediaFmtTime(durMs * ratio)} / ${this._mediaFmtTime(durMs)} · ${idx + 1}/${n}`
+          });
+          const controls = [
+            { name: st.playing ? ' ❚❚ ' : ' ▶ ', props: { [P.toggle]: 1 } },
+            { name: ' ‹ ', props: { [P.prev]: 1 } },
+            { name: ' › ', props: { [P.next]: 1 } },
+            { name: ' ↺ ', props: { [P.restart]: 1 } }
+          ];
+          if (cog) { controls.push(cog); cogShown = true; }
+          this.Buttons(id, controls);
+          if (c.caption) this.Button(id, { name: ColorText.dim(String(c.caption)) });
+        } else if (st.status === 'idle') {
+          this.Button(id, { name: ColorText.cyan('⏳ Loading 🎞 …') });
+        }
+      }
+      this._mediaEnsureTicker(sk, st);
+
+      if (ui) {
+        if (!cogShown) this.Button(id, { ...cog });
+        if (ui.open) await this._mediaConfigPanel(id, 'video', c, ui);
       }
       return st;
     };
@@ -32697,6 +32868,23 @@ function _fitCenter(str, width) {
 /**
  * Generate a stand-alone .js module from a builder state.
  */
+function _sbMediaConfig(it) {
+  const cfg = { ...(it.extra || {}), name: it.name || `${it.type}_${it.id}` }
+  if (it.selfConfig) cfg.config = true
+  for (const k of ['width', 'height']) {
+    if (Number(it[k]) > 0) cfg[k] = Number(it[k])
+  }
+  for (const k of ['alt', 'caption', 'colorMode', 'startPath']) {
+    if (it[k]) cfg[k] = it[k]
+  }
+  if (it.type === 'video') {
+    if (Number(it.frames) > 0) cfg.frames = Number(it.frames)
+    if (Number(it.frameDelay) > 0) cfg.frameDelay = Number(it.frameDelay)
+    if (it.autoplay) cfg.autoplay = true
+  }
+  return cfg
+}
+
 function _genFuncJS(state, syappRelPath) {
   const L = []
   L.push(`import SyAPP from ${JSON.stringify(syappRelPath)}`)
@@ -32976,6 +33164,12 @@ function _genFuncJS(state, syappRelPath) {
           L.push(`${indent}await this.Embs(id, ${JSON.stringify(cfg)})`)
           break
         }
+        case 'image':
+        case 'video': {
+          const method = it.type === 'video' ? 'Video' : 'Image'
+          L.push(`${indent}await this.${method}(id, ${JSON.stringify(it.source || '')}, ${JSON.stringify(_sbMediaConfig(it))})`)
+          break
+        }
         case 'connection': {
           const cfg = { name: it.name }
           if (it.config && typeof it.config === 'object') {
@@ -33074,7 +33268,9 @@ const _SB_METHOD_TO_ITEMTYPE = {
   Put: 'route',
   Delete: 'route',
   Chart: 'chart',
-  Connection: 'connection'
+  Connection: 'connection',
+  Image: 'image',
+  Video: 'video'
 }
 
 /**
@@ -33261,6 +33457,25 @@ function _sbMakeItemForMethod(methodName, id) {
         name: 'conn_' + id,
         config: {}
       }
+    case 'image':
+    case 'video': {
+      // Starts with no source and self config ON, so the file browser and
+      // the link/path field are available right in the preview.
+      const media = {
+        ...base,
+        name: `${t}_${id}`,
+        source: '',
+        selfConfig: true,
+        width: 0,
+        height: 0,
+        alt: '',
+        caption: '',
+        colorMode: '',
+        startPath: ''
+      }
+      if (t === 'video') Object.assign(media, { frames: 5, frameDelay: 1500, autoplay: false })
+      return media
+    }
     case 'embs':
       // Manager of many this.Emb() widgets. `embItems` holds the
       // persisted per-Emb configs and is kept in sync with the live
@@ -36115,6 +36330,21 @@ class SelfBuilder extends SyAPP_Func {
           } catch (_) { /* sync is best-effort */ }
           break
         }
+        case 'image':
+        case 'video': {
+          const mediaCfg = _sbMediaConfig(it)
+          const mediaKey = `${it.type}_${this._mediaNormalize(it.source || '', mediaCfg).name}`
+          if (it.type === 'video') await this.Video(id, it.source || '', mediaCfg)
+          else await this.Image(id, it.source || '', mediaCfg)
+          // Fold a source picked / pasted in the widget back into the item,
+          // so Save, Export and View Test Mode keep it.
+          const pickedSource = this.Storages.Get(id, `${mediaKey}_source`)
+          if (pickedSource) {
+            it.source = pickedSource
+            this.Storages.Delete(id, `${mediaKey}_source`)
+          }
+          break
+        }
         case 'connection': {
           const connCfg = it.config && typeof it.config === 'object'
             ? { ...it.config }
@@ -36517,6 +36747,24 @@ class SelfBuilder extends SyAPP_Func {
       case 'embs':
         mkProp('name', 'Name', 'string')
         mkProp('dropdown', 'Dropdown Config', 'json')
+        break
+
+      case 'image':
+      case 'video':
+        mkProp('name', 'Name', 'string')
+        mkProp('source', 'Link / Path', 'string')
+        mkProp('alt', 'Alt', 'string')
+        mkProp('caption', 'Caption', 'string')
+        mkProp('width', 'Width (0=auto)', 'number')
+        mkProp('height', 'Height (0=auto)', 'number')
+        mkProp('colorMode', 'Color (truecolor|256)', 'string')
+        mkProp('startPath', 'Browser Start Path', 'string')
+        mkToggle('selfConfig', 'Self Config ⚙')
+        if (it.type === 'video') {
+          mkProp('frames', 'Frames (2-12)', 'number')
+          mkProp('frameDelay', 'Frame Delay ms', 'number')
+          mkToggle('autoplay', 'Autoplay')
+        }
         break
 
       case 'connection':
@@ -37306,6 +37554,43 @@ function _sbCallToItem(call, sessionVar) {
           ? cfg.dropdown
           : {}
       };
+    }
+    case 'Image':
+    case 'Video': {
+      // Anything dynamic (variables, callbacks) stays as a raw code item.
+      const first = rest[0] !== undefined ? _sbParseValue(rest[0]) : '';
+      const second = rest[1] !== undefined ? _sbObjArg(rest[1]) : {};
+      if (first === _SB_CODE || second === null) return null;
+      let merged = {};
+      if (typeof first === 'string') merged.url = first;
+      else if (first && typeof first === 'object' && !Array.isArray(first)) merged = { ...first };
+      else return null;
+      Object.assign(merged, second);
+      const {
+        url: mUrl, path: mPath, src: mSrc, file: mFile,
+        name: mName, config: mSelf, width, height, alt, caption, colorMode, startPath,
+        frames, frameDelay, autoplay, ...extra
+      } = merged;
+      const type = call.method.toLowerCase();
+      const item = {
+        type,
+        name: typeof mName === 'string' && mName ? mName : `${type}_${_sbNid()}`,
+        source: String(mUrl || mPath || mSrc || mFile || ''),
+        selfConfig: mSelf === true,
+        width: Number(width) || 0,
+        height: Number(height) || 0,
+        alt: typeof alt === 'string' ? alt : '',
+        caption: typeof caption === 'string' ? caption : '',
+        colorMode: typeof colorMode === 'string' ? colorMode : '',
+        startPath: typeof startPath === 'string' ? startPath : '',
+        extra
+      };
+      if (type === 'video') {
+        item.frames = Number(frames) || 0;
+        item.frameDelay = Number(frameDelay) || 0;
+        item.autoplay = autoplay === true;
+      }
+      return item;
     }
     case 'Connection': {
       const cfg = rest[0] !== undefined ? _sbObjArg(rest[0]) : {};
