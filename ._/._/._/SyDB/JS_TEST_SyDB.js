@@ -875,6 +875,7 @@ class TestRun {
 
         const report = this.buildReport(levels);
         if (opts.log) this.writeLog(report);
+        if (opts.output) this.writeOutput(report);
         this.printFinalResults(report);
         return report;
     }
@@ -955,6 +956,75 @@ class TestRun {
         } catch (error) {
             report.run.logFile = null;
             this.out(`${this.c.red}Failed to write JSON log to ${target}: ${error.message}${this.c.reset}`);
+        }
+    }
+
+    writeOutput(report) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const target = this.opts.outputFile || path.join(process.cwd(), `sydb_api_test_result_${stamp}.txt`);
+        const s = report.summary;
+        const lines = [];
+        lines.push('SYDB 100% API TEST SUITE - RESULT');
+        lines.push('='.repeat(70));
+        lines.push(`Tool:        ${report.tool.name} v${report.tool.version}`);
+        lines.push(`Started:     ${report.run.startedAt}`);
+        lines.push(`Finished:    ${report.run.finishedAt}`);
+        lines.push(`Duration:    ${report.run.durationMs} ms`);
+        lines.push(`Server URL:  ${report.run.serverUrl} (${report.run.serverMode})`);
+        lines.push(`Levels:      ${report.run.levelsRun.join(', ')}`);
+        if (report.run.fatalError) lines.push(`Fatal error: ${report.run.fatalError}`);
+        lines.push('');
+
+        let lastLevel = null;
+        for (const step of this.steps) {
+            if (step.level !== lastLevel) {
+                if (lastLevel !== null) lines.push('');
+                lastLevel = step.level;
+                lines.push(step.level > 0 ? `LEVEL ${step.level} - ${LEVEL_NAMES[step.level]}` : 'PRE-RUN');
+                lines.push('-'.repeat(70));
+            }
+            lines.push(`#${String(step.step).padStart(4, '0')} [${step.status.toUpperCase()}] ${step.id} ` +
+                `${step.description} (${step.durationMs} ms)`);
+            if (step.details && step.status !== 'pass') lines.push(`        ${step.details}`);
+        }
+
+        lines.push('');
+        lines.push('='.repeat(70));
+        lines.push('FINAL TEST RESULTS');
+        lines.push('='.repeat(70));
+        lines.push(`Total Steps:       ${s.totalSteps}`);
+        lines.push(`Passed:            ${s.passed}`);
+        lines.push(`Failed:            ${s.failed}`);
+        lines.push(`Warnings:          ${s.warned}`);
+        lines.push(`Skipped:           ${s.skipped}`);
+        lines.push(`Critical Failures: ${s.criticalFailures}`);
+        lines.push(`Pass rate:         ${s.passRatePercent}% (passed / executed)`);
+        lines.push('');
+        lines.push('Level Breakdown:');
+        for (const level of s.levels) {
+            lines.push(`  Level ${level.level} ${level.name.padEnd(14)}: ${level.passed}/${level.total} passed, ` +
+                `${level.failed} failed, ${level.warned} warn, ${level.skipped} skip (${level.durationMs} ms)`);
+        }
+        lines.push('');
+        lines.push('Category Breakdown:');
+        for (const [label, entry] of Object.entries(s.categories)) {
+            const executed = entry.total - entry.skipped;
+            const pct = executed > 0 ? (entry.passed / executed) * 100 : 0;
+            lines.push(`  ${label.padEnd(20)}: ${String(entry.passed).padStart(3)}/${String(entry.total).padEnd(3)} ` +
+                `(${pct.toFixed(0).padStart(3)}%)`);
+        }
+        lines.push('');
+        lines.push(`VERDICT: ${s.verdict}`);
+        lines.push(`EXIT CODE: ${s.exitCode}`);
+        lines.push('');
+
+        try {
+            fs.writeFileSync(target, lines.join('\n'), 'utf8');
+            report.run.outputFile = target;
+            this.out(`${this.c.green}Test result file written to ${target}${this.c.reset}`);
+        } catch (error) {
+            report.run.outputFile = null;
+            this.out(`${this.c.red}Failed to write test result file to ${target}: ${error.message}${this.c.reset}`);
         }
     }
 
@@ -2773,6 +2843,8 @@ class SyDBApiTest {
             sydbPath: path.resolve(input.sydbPath || path.join(THIS_DIR, 'JS_SyDB.js')),
             log: Boolean(input.log),
             logFile: typeof input.log === 'string' ? path.resolve(input.log) : null,
+            output: Boolean(input.output),
+            outputFile: typeof input.output === 'string' ? path.resolve(input.output) : null,
             keep: Boolean(input.keep),
             longDuration,
             color: input.color === undefined ? Boolean(process.stdout.isTTY) : Boolean(input.color),
@@ -2824,6 +2896,9 @@ class SyDBApiTest {
             'OUTPUT:',
             '  --log[=FILE]        Write a JSON summary with numbered steps (default file name:',
             '                      sydb_api_test_log_<timestamp>.json in the current directory)',
+            '  --output, -o        Write a plain-text file with the test result (all steps + final summary) in the',
+            '                      current directory (sydb_api_test_result_<timestamp>.txt); works with any other args',
+            '  --output=FILE       Same as --output but writes the result to FILE',
             '  --verbose, -v       Extremely detailed logging (requests, responses, server output)',
             '  --no-color          Disable ANSI colors',
             '',
@@ -2903,6 +2978,10 @@ class SyDBApiTest {
                     break;
                 case '--no-color':
                     options.color = false;
+                    break;
+                case '--output':
+                case '-o':
+                    options.output = inline !== undefined && inline !== '' ? inline : true;
                     break;
                 case '--keep':
                     options.keep = true;
