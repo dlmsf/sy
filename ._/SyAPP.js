@@ -27014,6 +27014,518 @@ function levenshteinDistance(str1, str2) {
       return lines.join('\n');
     };
 
+    // --------------------------- Image / Video Methods ---------------------------
+    //
+    // this.Image(id, source, config)  /  this.Video(id, source, config)
+    //
+    // `source` may be a URL / path string OR a config object whose
+    // `url` / `path` / `src` / `file` property holds the source. A second
+    // `config` object is merged on top. Everything is rendered in the
+    // button area using half-block pixels (▀) with fg/bg colors, so the
+    // terminal's own cells act as pixels.
+
+    this._mediaFresh = () => ({
+      status: 'idle', progress: null, bytes: 0, total: 0, error: null, file: null,
+      pix: null, frames: null, duration: 0, sizeKey: null, busy: false,
+      playing: false, posMs: 0, startedAt: 0, initPlay: false, decodeProgress: 0
+    });
+
+    this._mediaNormalize = (src, cfg) => {
+      let c = {};
+      if (src && typeof src === 'object') c = { ...src };
+      else if (typeof src === 'string') c.url = src;
+      if (cfg && typeof cfg === 'object') c = { ...c, ...cfg };
+      c.source = String(c.url || c.path || c.src || c.file || '');
+      if (!c.name) c.name = createHash('sha1').update(c.source).digest('hex').slice(0, 10);
+      c.name = String(c.name).replace(/[^a-zA-Z0-9_\-]/g, '_');
+      return c;
+    };
+
+    this._mediaFmtBytes = (n) => {
+      if (n < 1024) return `${n} B`;
+      if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+      return `${(n / 1048576).toFixed(1)} MB`;
+    };
+
+    this._mediaFmtTime = (ms) => {
+      const s = Math.max(0, Math.floor(ms / 1000));
+      return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    this._mediaBar = (p, n = 24) => {
+      const f = Math.max(0, Math.min(n, Math.round(p * n)));
+      return '█'.repeat(f) + '░'.repeat(n - f);
+    };
+
+    // Redraw the current screen (used by async download/decode progress).
+    this._mediaRedraw = () => {
+      try {
+        const syapp = this._syappInstance;
+        if (!syapp) return;
+        if (typeof syapp._shouldRefreshFunction === 'function' && syapp._shouldRefreshFunction(this.Name)) return;
+        const session = syapp.Sessions.get(syapp.MainSessionID);
+        if (!session || session.InAction || session.ActualPath !== this.Name) return;
+        if (syapp.HUD && syapp.HUD.isEditing) return;
+        const page = session.ActualProps && session.ActualProps.page;
+        syapp.LoadScreen(this.Name, {
+          props: page ? { page, _isRefresh: true, _resizeRedraw: true } : { _isRefresh: true, _resizeRedraw: true },
+          resetSelection: false
+        }).catch(() => {});
+      } catch (_) { /* never break the host */ }
+    };
+
+    // HTTP(S) download with progress and redirect support.
+    this._mediaDownload = async (srcUrl, st, redraw, hops = 0) => {
+      const lib = /^https:/i.test(srcUrl) ? (await import('https')).default : http;
+      return new Promise((resolve, reject) => {
+        const req = lib.get(srcUrl, { headers: { 'User-Agent': 'SyAPP' } }, (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hops < 5) {
+            res.resume();
+            let next;
+            try { next = new URL(res.headers.location, srcUrl).href; } catch (e) { reject(e); return; }
+            this._mediaDownload(next, st, redraw, hops + 1).then(resolve, reject);
+            return;
+          }
+          if (res.statusCode !== 200) { res.resume(); reject(new Error(`HTTP ${res.statusCode}`)); return; }
+          const total = parseInt(res.headers['content-length'], 10) || 0;
+          let ext = '';
+          try { ext = path.extname(new URL(srcUrl).pathname).slice(0, 8); } catch (_) {}
+          const dir = path.join(os.tmpdir(), 'syapp_media');
+          try { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
+          const file = path.join(dir, createHash('sha1').update(srcUrl).digest('hex').slice(0, 16) + ext);
+          const ws = fs.createWriteStream(file);
+          let got = 0, last = 0;
+          st.total = total;
+          res.on('data', (ch) => {
+            got += ch.length;
+            st.bytes = got;
+            st.progress = total ? got / total : null;
+            const now = Date.now();
+            if (now - last > 150) { last = now; redraw(); }
+          });
+          const fail = (e) => { try { ws.destroy(); fs.unlinkSync(file); } catch (_) {} reject(e); };
+          res.on('error', fail);
+          res.on('aborted', () => fail(new Error('Connection aborted')));
+          ws.on('error', fail);
+          ws.on('finish', () => resolve(file));
+          res.pipe(ws);
+        });
+        req.on('error', reject);
+        req.setTimeout(20000, () => req.destroy(new Error('Timeout')));
+      });
+    };
+
+    this._mediaFetch = async (c, st, redraw) => {
+      let s = c.source;
+      if (/^https?:\/\//i.test(s)) return await this._mediaDownload(s, st, redraw);
+      if (/^file:\/\//i.test(s)) s = fileURLToPath(s);
+      if (s.startsWith('~')) s = path.join(os.homedir(), s.slice(1));
+      const abs = path.resolve(s);
+      if (!fs.existsSync(abs)) throw new Error(`File not found: ${s}`);
+      if (!fs.statSync(abs).isFile()) throw new Error(`Not a file: ${s}`);
+      return abs;
+    };
+
+    // Reads width/height/duration from `ffmpeg -i` output (null without ffmpeg).
+    this._mediaProbe = (file) => {
+      try {
+        const r = spawnSync('ffmpeg', ['-hide_banner', '-i', file], { encoding: 'utf8', timeout: 15000 });
+        if (r.error) return null;
+        const txt = String(r.stderr || '');
+        const d = txt.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+        const v = txt.match(/Video:[^\n]*?,\s*(\d{2,5})x(\d{2,5})/);
+        return {
+          duration: d ? (+d[1]) * 3600 + (+d[2]) * 60 + parseFloat(d[3]) : 0,
+          width: v ? +v[1] : 0,
+          height: v ? +v[2] : 0
+        };
+      } catch (_) { return null; }
+    };
+
+    // Fit the source into the terminal (2 pixels per cell vertically).
+    this._mediaFit = (iw, ih, c) => {
+      const cols = stdout.columns || 80, rows = stdout.rows || 24;
+      const maxW = Math.max(4, Math.min(c.width || cols - 2, cols - 2));
+      const maxH = Math.max(6, c.height || Math.max(6, Math.min(30, rows - 10))) * 2;
+      let w, h;
+      if (!iw || !ih) { w = maxW; h = maxH; }
+      else {
+        const s = Math.min(maxW / iw, maxH / ih);
+        w = Math.max(2, Math.round(iw * s));
+        h = Math.max(2, Math.round(ih * s));
+      }
+      h -= h % 2; if (h < 2) h = 2;
+      return { w, h };
+    };
+
+    this._mediaFfmpegFrame = (file, w, h, atSec) => new Promise((resolve) => {
+      const args = ['-v', 'error'];
+      if (atSec > 0) args.push('-ss', String(atSec));
+      args.push('-i', file, '-frames:v', '1', '-vf', `scale=${w}:${h}:flags=area`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1');
+      let p, tm = null, done = false;
+      const fin = (v) => { if (!done) { done = true; if (tm) clearTimeout(tm); resolve(v); } };
+      try { p = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'ignore'] }); }
+      catch (_) { return resolve(null); }
+      const chunks = [];
+      tm = setTimeout(() => { try { p.kill('SIGKILL'); } catch (_) {} fin(null); }, 30000);
+      p.stdout.on('data', (d) => chunks.push(d));
+      p.on('error', () => fin(null));
+      p.on('close', () => { const b = Buffer.concat(chunks); fin(b.length >= w * h * 3 ? b.slice(0, w * h * 3) : null); });
+    });
+
+    // Box-average resize of an RGB24 buffer.
+    this._mediaResize = (src, sw, sh, w, h) => {
+      const out = Buffer.alloc(w * h * 3);
+      for (let y = 0; y < h; y++) {
+        const y0 = Math.floor(y * sh / h), y1 = Math.max(y0 + 1, Math.floor((y + 1) * sh / h));
+        for (let x = 0; x < w; x++) {
+          const x0 = Math.floor(x * sw / w), x1 = Math.max(x0 + 1, Math.floor((x + 1) * sw / w));
+          let r = 0, g = 0, b = 0, n = 0;
+          for (let yy = y0; yy < y1 && yy < sh; yy++) {
+            for (let xx = x0; xx < x1 && xx < sw; xx++) {
+              const i = (yy * sw + xx) * 3;
+              r += src[i]; g += src[i + 1]; b += src[i + 2]; n++;
+            }
+          }
+          const o = (y * w + x) * 3;
+          if (n) { out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; }
+        }
+      }
+      return out;
+    };
+
+    // Dependency-free PNG decoder (8-bit, non-interlaced). Returns RGB24 or null.
+    this._mediaDecodePNG = async (file) => {
+      try {
+        const zlib = (await import('zlib')).default;
+        const b = fs.readFileSync(file);
+        if (b.length < 8 || b.readUInt32BE(0) !== 0x89504e47) return null;
+        let p = 8, w = 0, h = 0, bd = 0, ct = 0, il = 0, plte = null;
+        const idat = [];
+        while (p + 8 <= b.length) {
+          const len = b.readUInt32BE(p), type = b.toString('ascii', p + 4, p + 8), d = b.slice(p + 8, p + 8 + len);
+          if (type === 'IHDR') { w = d.readUInt32BE(0); h = d.readUInt32BE(4); bd = d[8]; ct = d[9]; il = d[12]; }
+          else if (type === 'PLTE') plte = d;
+          else if (type === 'IDAT') idat.push(d);
+          else if (type === 'IEND') break;
+          p += 12 + len;
+        }
+        if (bd !== 8 || il !== 0 || !w || !h) return null;
+        const ch = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[ct];
+        if (!ch) return null;
+        const raw = zlib.inflateSync(Buffer.concat(idat));
+        const stride = w * ch;
+        const px = Buffer.alloc(h * stride);
+        for (let y = 0; y < h; y++) {
+          const f = raw[y * (stride + 1)], row = y * stride, src = y * (stride + 1) + 1;
+          for (let x = 0; x < stride; x++) {
+            const a = x >= ch ? px[row + x - ch] : 0;
+            const up = y > 0 ? px[row - stride + x] : 0;
+            const cc = (x >= ch && y > 0) ? px[row - stride + x - ch] : 0;
+            let v = raw[src + x];
+            if (f === 1) v += a;
+            else if (f === 2) v += up;
+            else if (f === 3) v += (a + up) >> 1;
+            else if (f === 4) {
+              const pp = a + up - cc, pa = Math.abs(pp - a), pb = Math.abs(pp - up), pc = Math.abs(pp - cc);
+              v += (pa <= pb && pa <= pc) ? a : (pb <= pc ? up : cc);
+            }
+            px[row + x] = v & 255;
+          }
+        }
+        const rgb = Buffer.alloc(w * h * 3);
+        for (let i = 0; i < w * h; i++) {
+          const s = i * ch, o = i * 3;
+          let r, g, bl, al = 255;
+          if (ct === 0) { r = g = bl = px[s]; }
+          else if (ct === 2) { r = px[s]; g = px[s + 1]; bl = px[s + 2]; }
+          else if (ct === 3) { const k = px[s] * 3; if (!plte) return null; r = plte[k]; g = plte[k + 1]; bl = plte[k + 2]; }
+          else if (ct === 4) { r = g = bl = px[s]; al = px[s + 1]; }
+          else { r = px[s]; g = px[s + 1]; bl = px[s + 2]; al = px[s + 3]; }
+          rgb[o] = r * al / 255; rgb[o + 1] = g * al / 255; rgb[o + 2] = bl * al / 255;
+        }
+        return { w, h, data: rgb };
+      } catch (_) { return null; }
+    };
+
+    // Image → { w, h, data(RGB24) } sized for the terminal.
+    this._mediaLoadPixels = async (file, c) => {
+      const info = this._mediaProbe(file);
+      if (info && info.width) {
+        const { w, h } = this._mediaFit(info.width, info.height, c);
+        const d = await this._mediaFfmpegFrame(file, w, h, 0);
+        if (d) return { w, h, data: d };
+      }
+      const png = await this._mediaDecodePNG(file);
+      if (png) {
+        const { w, h } = this._mediaFit(png.w, png.h, c);
+        return { w, h, data: this._mediaResize(png.data, png.w, png.h, w, h) };
+      }
+      // ImageMagick fallback
+      let iw = 0, ih = 0;
+      for (const [bin, a] of [['magick', ['identify', '-format', '%w %h', file + '[0]']], ['identify', ['-format', '%w %h', file + '[0]']]]) {
+        try {
+          const r = spawnSync(bin, a, { encoding: 'utf8', timeout: 15000 });
+          const m = !r.error && r.status === 0 && String(r.stdout).trim().match(/^(\d+)\s+(\d+)/);
+          if (m) { iw = +m[1]; ih = +m[2]; break; }
+        } catch (_) {}
+      }
+      if (iw && ih) {
+        const { w, h } = this._mediaFit(iw, ih, c);
+        for (const bin of ['magick', 'convert']) {
+          try {
+            const r = spawnSync(bin, [file + '[0]', '-resize', `${w}x${h}!`, '-depth', '8', 'rgb:-'],
+              { maxBuffer: w * h * 3 + 1048576, timeout: 30000 });
+            if (!r.error && r.status === 0 && r.stdout && r.stdout.length >= w * h * 3) {
+              return { w, h, data: r.stdout.slice(0, w * h * 3) };
+            }
+          } catch (_) {}
+        }
+      }
+      throw new Error('Cannot decode image (install ffmpeg or ImageMagick; PNG works natively)');
+    };
+
+    // Video → N evenly spaced frames, each pre-rendered into terminal lines.
+    this._mediaLoadFrames = async (st, c, redraw) => {
+      const info = this._mediaProbe(st.file);
+      if (!info || !info.width) throw new Error('ffmpeg is required to read videos');
+      const n = Math.max(2, Math.min(12, parseInt(c.frames, 10) || 5));
+      const dur = info.duration || 0;
+      const { w, h } = this._mediaFit(info.width, info.height, c);
+      const frames = [];
+      for (let i = 0; i < n; i++) {
+        st.decodeProgress = i / n; redraw();
+        const t = dur ? dur * (i + 0.5) / n : 0;
+        const d = await this._mediaFfmpegFrame(st.file, w, h, t);
+        if (!d) throw new Error(`Could not extract frame ${i + 1}/${n}`);
+        frames.push({ w, h, lines: this._mediaLines({ w, h, data: d }, c) });
+      }
+      st.frames = frames;
+      st.duration = dur || n * 2;
+    };
+
+    // RGB24 pixels → terminal lines (two pixels per cell via ▀).
+    this._mediaLines = (pix, c) => {
+      const { w, h, data } = pix;
+      const tc = c.colorMode !== '256';
+      const c256 = (r, g, b) => 16 + 36 * Math.round(r / 51) + 6 * Math.round(g / 51) + Math.round(b / 51);
+      const lines = [];
+      for (let y = 0; y < h; y += 2) {
+        let s = '', last = '';
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 3, j = ((y + 1) * w + x) * 3;
+          const fg = tc ? `38;2;${data[i]};${data[i + 1]};${data[i + 2]}` : `38;5;${c256(data[i], data[i + 1], data[i + 2])}`;
+          const bg = tc ? `48;2;${data[j]};${data[j + 1]};${data[j + 2]}` : `48;5;${c256(data[j], data[j + 1], data[j + 2])}`;
+          const k = fg + bg;
+          if (k !== last) { s += `\x1b[${fg};${bg}m`; last = k; }
+          s += '▀';
+        }
+        lines.push(s + '\x1b[0m');
+      }
+      return lines;
+    };
+
+    // Async pipeline shared by Image and Video (never throws).
+    this._mediaRun = async (kind, c, st) => {
+      const redraw = () => this._mediaRedraw();
+      st.busy = true;
+      try {
+        if (!st.file) { st.status = 'loading'; redraw(); st.file = await this._mediaFetch(c, st, redraw); }
+        if (!st.pix && !st.frames) st.status = 'decoding';
+        redraw();
+        if (kind === 'image') st.pix = Object.assign(await this._mediaLoadPixels(st.file, c), {});
+        else await this._mediaLoadFrames(st, c, redraw);
+        if (kind === 'image') st.pix.lines = this._mediaLines(st.pix, c);
+        st.status = 'ready';
+        st.error = null;
+        if (kind === 'video' && !st.initPlay) {
+          st.initPlay = true;
+          if (c.autoplay !== false) { st.playing = true; st.startedAt = Date.now(); st.posMs = 0; }
+        }
+      } catch (e) {
+        if (!st.pix && !st.frames) {
+          st.status = 'error';
+          st.error = (e && e.message) ? e.message : String(e);
+          if (typeof c.onError === 'function') { try { c.onError(e); } catch (_) {} }
+        }
+      } finally {
+        st.busy = false;
+        redraw();
+      }
+    };
+
+    this._mediaVideoPos = (st) => {
+      const dur = (st.duration || 0) * 1000;
+      if (!dur) return 0;
+      const t = st.posMs + (st.playing ? Date.now() - st.startedAt : 0);
+      return t % dur;
+    };
+
+    this._mediaTickers = new Map();
+    this._mediaEnsureTicker = (key, st) => {
+      const has = this._mediaTickers.has(key);
+      const syapp = this._syappInstance;
+      const globalRefresh = !!(syapp && typeof syapp._shouldRefreshFunction === 'function' && syapp._shouldRefreshFunction(this.Name));
+      const need = st.playing && st.status === 'ready' && !globalRefresh;
+      if (!need) {
+        if (has) { clearInterval(this._mediaTickers.get(key)); this._mediaTickers.delete(key); }
+        return;
+      }
+      if (!has) {
+        const tm = setInterval(() => {
+          if (!st.playing) { clearInterval(tm); this._mediaTickers.delete(key); return; }
+          this._mediaRedraw();
+        }, 500);
+        if (tm.unref) tm.unref();
+        this._mediaTickers.set(key, tm);
+      }
+    };
+
+    // Shared status views (loading / decoding / error). Returns true if handled.
+    this._mediaRenderStatus = (id, kind, c, st, retryProp) => {
+      const icon = kind === 'image' ? '🖼' : '🎞';
+      const label = c.alt || c.name;
+      if (st.status === 'loading') {
+        let txt;
+        if (st.progress != null) txt = `[${this._mediaBar(st.progress)}] ${Math.round(st.progress * 100)}% (${this._mediaFmtBytes(st.bytes)}/${this._mediaFmtBytes(st.total)})`;
+        else if (st.bytes) txt = `${this._mediaFmtBytes(st.bytes)} downloaded`;
+        else txt = 'connecting…';
+        this.Button(id, { name: ColorText.cyan(`⏳ Loading ${icon} ${_fit(label, 30)}  `) + txt });
+        return true;
+      }
+      if (st.status === 'decoding') {
+        const p = (kind === 'video' && st.decodeProgress) ? ` [${this._mediaBar(st.decodeProgress, 16)}]` : '';
+        this.Button(id, { name: ColorText.cyan(`⏳ Rendering ${icon} ${_fit(label, 30)}…${p}`) });
+        return true;
+      }
+      if (st.status === 'error') {
+        this.Button(id, { name: ColorText.red(`⚠ ${icon} Could not load "${_fit(c.alt || c.source, 40)}": ${_fit(st.error || 'unknown error', 60)}`) });
+        this.Button(id, { name: ColorText.brightYellow('↻ Retry'), props: { [retryProp]: 1 } });
+        return true;
+      }
+      return false;
+    };
+
+    /**
+     * Display an image using the terminal's pixels and colors.
+     * @param {string} id - User/build ID
+     * @param {string|Object} source - URL/path, or config object with url/path/src/file
+     * @param {Object} [config] - { name, width, height (cells), alt, colorMode: 'truecolor'|'256', onError(err), caption }
+     * @returns {Promise<Object|null>} Widget state
+     */
+    this.Image = async (id, source = '', config = {}) => {
+      if (!this.Builds.has(id)) {
+        if (this.Log) console.log(`this.Image() Error - userBuild not found | BuildID: ${id}`);
+        return null;
+      }
+      const c = this._mediaNormalize(source, config);
+      const sk = `image_${c.name}`;
+      let st = this.Storages.Get(id, sk);
+      if (!st) { st = this._mediaFresh(); this.Storages.Set(id, sk, st); }
+      const curProps = this.Builds.get(id).Session.ActualProps || {};
+      const retryProp = `${sk}_retry`;
+      if (curProps[retryProp]) { delete curProps[retryProp]; Object.assign(st, this._mediaFresh()); }
+
+      if (!c.source) {
+        this.Button(id, { name: ColorText.red('⚠ 🖼 No image source provided') });
+        return st;
+      }
+
+      const sizeKey = `${stdout.columns || 80}x${stdout.rows || 24}|${c.width || ''}x${c.height || ''}`;
+      if (!st.busy && (st.status === 'idle' || (st.status === 'ready' && st.sizeKey !== sizeKey))) {
+        st.sizeKey = sizeKey;
+        this._mediaRun('image', c, st);
+      }
+
+      if (this._mediaRenderStatus(id, 'image', c, st, retryProp)) return st;
+      if (st.status === 'ready' && st.pix) {
+        for (const line of st.pix.lines) this.Button(id, { name: line });
+        if (c.caption) this.Button(id, { name: ColorText.dim(String(c.caption)) });
+      } else if (st.status === 'idle') {
+        this.Button(id, { name: ColorText.cyan('⏳ Loading 🖼 …') });
+      }
+      return st;
+    };
+
+    /**
+     * Display a video as a very slow animation of a few frames (default 5)
+     * spread across its duration, looping forever, with play/stop and time.
+     * Requires ffmpeg.
+     * @param {string} id - User/build ID
+     * @param {string|Object} source - URL/path, or config object with url/path/src/file
+     * @param {Object} [config] - { name, width, height, alt, frames (2-12, default 5), autoplay (default true), colorMode, onError(err), caption }
+     * @returns {Promise<Object|null>} Widget state
+     */
+    this.Video = async (id, source = '', config = {}) => {
+      if (!this.Builds.has(id)) {
+        if (this.Log) console.log(`this.Video() Error - userBuild not found | BuildID: ${id}`);
+        return null;
+      }
+      const c = this._mediaNormalize(source, config);
+      const sk = `video_${c.name}`;
+      let st = this.Storages.Get(id, sk);
+      if (!st) { st = this._mediaFresh(); this.Storages.Set(id, sk, st); }
+      const curProps = this.Builds.get(id).Session.ActualProps || {};
+      const P = {
+        retry: `${sk}_retry`, toggle: `${sk}_toggle`, restart: `${sk}_restart`,
+        prev: `${sk}_prev`, next: `${sk}_next`
+      };
+      if (curProps[P.retry]) { delete curProps[P.retry]; Object.assign(st, this._mediaFresh()); }
+
+      if (!c.source) {
+        this.Button(id, { name: ColorText.red('⚠ 🎞 No video source provided') });
+        return st;
+      }
+
+      if (st.status === 'ready' && st.frames) {
+        const n = st.frames.length, durMs = st.duration * 1000;
+        const stepTo = (dir) => {
+          const idx = Math.min(n - 1, Math.floor(this._mediaVideoPos(st) / durMs * n));
+          st.playing = false;
+          st.posMs = (((idx + dir) % n + n) % n) * durMs / n;
+        };
+        if (curProps[P.toggle]) {
+          delete curProps[P.toggle];
+          if (st.playing) { st.posMs = this._mediaVideoPos(st); st.playing = false; }
+          else { st.startedAt = Date.now(); st.playing = true; }
+        }
+        if (curProps[P.restart]) { delete curProps[P.restart]; st.posMs = 0; st.startedAt = Date.now(); }
+        if (curProps[P.prev]) { delete curProps[P.prev]; stepTo(-1); }
+        if (curProps[P.next]) { delete curProps[P.next]; stepTo(1); }
+      }
+
+      const sizeKey = `${stdout.columns || 80}x${stdout.rows || 24}|${c.width || ''}x${c.height || ''}`;
+      if (!st.busy && (st.status === 'idle' || (st.status === 'ready' && st.sizeKey !== sizeKey))) {
+        st.sizeKey = sizeKey;
+        this._mediaRun('video', c, st);
+      }
+
+      if (this._mediaRenderStatus(id, 'video', c, st, P.retry)) return st;
+
+      if (st.status === 'ready' && st.frames) {
+        const n = st.frames.length, durMs = st.duration * 1000;
+        const pos = this._mediaVideoPos(st);
+        const idx = Math.min(n - 1, Math.floor(pos / durMs * n));
+        for (const line of st.frames[idx].lines) this.Button(id, { name: line });
+        this.Button(id, {
+          name: `${st.playing ? ColorText.green('▶') : ColorText.yellow('⏸')} ` +
+            `${this._mediaFmtTime(pos)} / ${this._mediaFmtTime(durMs)}  ` +
+            `[${this._mediaBar(pos / durMs, 24)}]  ` + ColorText.dim(`frame ${idx + 1}/${n}`)
+        });
+        this.Buttons(id, [
+          { name: st.playing ? ColorText.brightYellow('⏸ Stop') : ColorText.brightGreen('▶ Play'), props: { [P.toggle]: 1 } },
+          { name: '⏮ Restart', props: { [P.restart]: 1 } },
+          { name: '◀ Frame', props: { [P.prev]: 1 } },
+          { name: 'Frame ▶', props: { [P.next]: 1 } }
+        ]);
+        if (c.caption) this.Button(id, { name: ColorText.dim(String(c.caption)) });
+        this._mediaEnsureTicker(sk, st);
+      } else if (st.status === 'idle') {
+        this.Button(id, { name: ColorText.cyan('⏳ Loading 🎞 …') });
+      }
+      return st;
+    };
+
     // --------------------------- Build Method ---------------------------
 
     this.Build = async (props = { session: new Session }) => {
