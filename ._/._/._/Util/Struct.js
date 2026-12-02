@@ -9,6 +9,12 @@ import { CodeParser, Selection, CodeEmitter, CLIMenu } from './CodeParser.js';
 
 const execFileAsync = promisify(execFile);
 
+// Default split used when a struct is re-opened from struct_parts/
+// (node Struct.js struct_parts/). null = normal behavior (no split).
+// Only generateStruct callers that do NOT pass splitEnabled use it,
+// so the customize wizard (which always passes its own) is unaffected.
+let structDefaultSplit = null;
+
 // ============================================================
 //  ANSI escape codes for terminal control
 // ============================================================
@@ -1291,6 +1297,9 @@ async function collectImportedFiles(filePath, maxDepth, visited = new Set()) {
 //  Generate struct file from a list of absolute paths
 // ============================================================
 async function generateStruct(filePaths, outputFileName = 'struct.txt', options = {}) {
+    if (structDefaultSplit && options.splitEnabled === undefined) {
+        options = { ...options, ...structDefaultSplit };
+    }
     const {
         includeInstructions = false,
         userDemand = '',
@@ -1775,6 +1784,9 @@ async function loadState(saveName) {
 //  resume the most recent generation / customize flow.
 // ============================================================
 async function saveLastState(state) {
+    if (structDefaultSplit && state && !state.wizard) {
+        state = { ...state, ...structDefaultSplit, splitDefault: true };
+    }
     try {
         const savePath = path.join(os.tmpdir(), 'struct_last.json');
         await fs.writeFile(savePath, JSON.stringify(state, null, 2), 'utf8');
@@ -3628,10 +3640,10 @@ async function interactiveMode(initialState = null) {
         let deepthinkBudget = 4000;       // int  (default: 4000 tokens ~= one minute)
         let deepthinkStrategy = 'auto';   // string ('auto'|'socratic'|...|'custom')
         let deepthinkCustomStrategy = ''; // string (only used when strategy === 'custom')
-        let splitEnabled = false;         // bool (default: OFF)
-        let splitMode = 'tokens';         // 'tokens' | 'parts' (default: tokens)
-        let splitTokensPerPart = 30000;   // int (default: 30000 tokens per part)
-        let splitPartsCount = 5;          // int (default: 5 parts, only used when splitMode='parts')
+        let splitEnabled = !!structDefaultSplit;  // bool (default: OFF, ON when re-opened from struct_parts/)
+        let splitMode = structDefaultSplit ? structDefaultSplit.splitMode : 'tokens';         // 'tokens' | 'parts' (default: tokens)
+        let splitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 30000;   // int (default: 30000 tokens per part)
+        let splitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;          // int (default: 5 parts, only used when splitMode='parts')
         let saveName = '';                // string
 
         // Estimated total struct tokens used ONLY for the live split
@@ -5774,6 +5786,145 @@ async function interactiveMode(initialState = null) {
         await askQuestion('Press Enter to return...');
     }
 
+    // ========================================================
+    //  REBASE ROOT of ALL selected files.
+    //
+    //  Detects the common root directory of the selected files,
+    //  asks for ONE new root path and swaps only that leading
+    //  part, keeping each file's sub-path (e.g. /a/proj/src/x.js
+    //  with root /a/proj -> new root /b/proj2 = /b/proj2/src/x.js).
+    //  Files that do not exist under the new root are kept where
+    //  they are. Uses the SAME selectFile/deselectFile helpers as
+    //  the rest of the browser, so totals stay consistent.
+    // ========================================================
+    async function rebaseSelectedFilesRoot() {
+        if (selectedFiles.size === 0) {
+            return;
+        }
+
+        process.stdin.removeListener('data', onKeypress);
+        process.stdin.setRawMode(false);
+
+        try {
+            const files = [...selectedFiles].sort();
+
+            // Common root = longest shared directory (segment-wise).
+            let rootSegments = null;
+            for (const f of files) {
+                const segs = path.dirname(f).split(path.sep);
+                if (rootSegments === null) {
+                    rootSegments = segs;
+                } else {
+                    let i = 0;
+                    while (i < rootSegments.length && i < segs.length && rootSegments[i] === segs[i]) i++;
+                    rootSegments = rootSegments.slice(0, i);
+                }
+            }
+            let oldRoot = rootSegments.join(path.sep);
+            if (oldRoot === '') oldRoot = path.sep;
+
+            console.log(`\n${YELLOW}${BOLD}=== REBASE ROOT OF SELECTED FILES ===${RESET}`);
+            console.log(`Files selected: ${selectedFiles.size}`);
+            console.log(`Current root (common path): ${BOLD}${oldRoot}${RESET}`);
+            console.log(`Only this leading part is replaced; sub-paths are kept.`);
+            console.log(`Empty answer = cancel. Relative paths and ~ are accepted.\n`);
+
+            const rootAnswer = await askQuestion('Old root (Enter = detected one above):');
+            if (rootAnswer !== '') {
+                let customOld = rootAnswer;
+                if (customOld === '~' || customOld.startsWith('~/')) {
+                    customOld = path.join(os.homedir(), customOld.slice(1));
+                }
+                oldRoot = path.resolve(customOld);
+            }
+
+            const newAnswer = await askQuestion('New root path:');
+            if (newAnswer === '') {
+                console.log(`${YELLOW}Cancelled.${RESET}`);
+                await askQuestion('Press Enter to return...');
+                return;
+            }
+
+            let newRootInput = newAnswer;
+            if (newRootInput === '~' || newRootInput.startsWith('~/')) {
+                newRootInput = path.join(os.homedir(), newRootInput.slice(1));
+            }
+            const newRoot = path.resolve(newRootInput);
+
+            const mappings = [];
+            let outside = 0;
+            let missing = 0;
+
+            for (const f of files) {
+                const rel = path.relative(oldRoot, f);
+                if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+                    outside++;
+                    continue;
+                }
+                const target = path.join(newRoot, rel);
+                let exists = true;
+                try {
+                    const st = await fs.stat(target);
+                    if (!st.isFile()) exists = false;
+                } catch {
+                    exists = false;
+                }
+                if (!exists) missing++;
+                mappings.push({ from: f, to: target, exists });
+            }
+
+            const movable = mappings.filter(m => m.exists && m.from !== m.to);
+
+            console.log(`\n${BOLD}Preview:${RESET}`);
+            mappings.slice(0, 8).forEach(m => {
+                const mark = m.exists ? `${GREEN}✓${RESET}` : `${RED}✗ missing${RESET}`;
+                console.log(`  ${m.from}\n    -> ${m.to} ${mark}`);
+            });
+            if (mappings.length > 8) {
+                console.log(`  ... and ${mappings.length - 8} more`);
+            }
+            console.log(
+                `\n${GREEN}${movable.length} file(s) will be moved${RESET}` +
+                (missing > 0 ? ` | ${RED}${missing} not found under the new root (kept as is)${RESET}` : '') +
+                (outside > 0 ? ` | ${YELLOW}${outside} outside the old root (kept as is)${RESET}` : '')
+            );
+
+            if (movable.length === 0) {
+                console.log(`${YELLOW}Nothing to change.${RESET}`);
+                await askQuestion('Press Enter to return...');
+                return;
+            }
+
+            const confirm = await askQuestion('Apply? (y/N):');
+            if (confirm.toLowerCase() !== 'y') {
+                console.log(`${YELLOW}Cancelled.${RESET}`);
+                await askQuestion('Press Enter to return...');
+                return;
+            }
+
+            let parsedDropped = 0;
+            for (const m of movable) {
+                const wasReference = referenceOnlyFiles.has(m.from);
+                if (parsedFiles.has(m.from)) parsedDropped++;
+                deselectFile(m.from);
+                await selectFile(m.to);
+                if (wasReference) referenceOnlyFiles.add(m.to);
+            }
+
+            console.log(`\n${GREEN}Applied: ${movable.length} file(s) moved to the new root.${RESET}`);
+            if (parsedDropped > 0) {
+                console.log(`${YELLOW}${parsedDropped} PARSED file(s) lost their parsed filter (new file = new content); re-parse if needed.${RESET}`);
+            }
+            console.log(`${BOLD}Selection now: ${selectedFiles.size} file(s).${RESET}`);
+            await askQuestion('Press Enter to return...');
+        } finally {
+            process.stdin.setRawMode(true);
+            process.stdin.resume();
+            process.stdin.on('data', onKeypress);
+            render();
+        }
+    }
+
     const onKeypress = async (key) => {
         const maxEntries = getMaxEntries();
 
@@ -6227,6 +6378,11 @@ async function interactiveMode(initialState = null) {
             return;
         }
 
+        if (key === 'R') {
+            await rebaseSelectedFilesRoot();
+            return;
+        }
+
         if (key === 'b' || key === 'B') {
             const parent = path.dirname(currentDirectory);
 
@@ -6279,6 +6435,19 @@ async function interactiveMode(initialState = null) {
     //  is untouched when no initialState is provided.
     // ========================================================
     if (initialState) {
+        // Re-opened from struct_parts/ (or a `last` saved from it): every
+        // generation that does not choose its own split regenerates in
+        // parts again, with the same part size as the merged parts.
+        if (initialState.splitDefault === true && initialState.splitEnabled === true) {
+            structDefaultSplit = {
+                splitEnabled: true,
+                splitMode: initialState.splitMode === 'parts' ? 'parts' : 'tokens',
+                splitTokensPerPart: (Number.isFinite(initialState.splitTokensPerPart) && initialState.splitTokensPerPart > 0)
+                    ? initialState.splitTokensPerPart : 20000,
+                splitPartsCount: (Number.isFinite(initialState.splitPartsCount) && initialState.splitPartsCount > 0)
+                    ? initialState.splitPartsCount : 5,
+            };
+        }
         // Persist any previously-typed prompt so pressing P right
         // after a resume (or after loading a struct file) re-opens
         // the editor pre-filled with the saved request text.
@@ -6754,12 +6923,284 @@ async function splitStructFile(structFilePath, tokensPerPart = 30000) {
 }
 
 // ============================================================
+//  DIRECT RUNNER: merge a struct_parts/ directory back into ONE
+//  struct (the inverse of `split`).
+//
+//  Usage:
+//      node Struct.js struct_parts/            -> merge and return to
+//                                                 the prompt (P flow)
+//                                                 or to the customize
+//                                                 wizard when the struct
+//                                                 came from one. Finishing
+//                                                 the generation writes
+//                                                 the parts AGAIN
+//                                                 (struct_parts/), with
+//                                                 the same part size.
+//      node Struct.js struct_parts/ --single   -> same, but finishing the
+//                                                 generation writes a
+//                                                 single struct.txt
+//                                                 (the old behavior)
+//      node Struct.js struct_parts/ --file     -> only merge and write
+//                                                 ./struct.txt, no
+//                                                 interactive flow
+//      node Struct.js struct_parts/ --file out.txt
+//
+//  Parts are joined in numeric order (struct_part_1, _2, ...).
+//  The multi-part notice that `split` prepends to PART 1 is
+//  removed, so the result is the original struct.
+//
+//  Purely additive: does NOT touch split, the wizard, the
+//  generate flow, or any save/load behavior.
+// ============================================================
+async function readStructPartsDir(dirPath) {
+    let names;
+    try {
+        names = await fs.readdir(dirPath);
+    } catch {
+        return null;
+    }
+
+    const found = [];
+    for (const n of names) {
+        const m = n.match(/^struct_part_(\d+)\.txt$/);
+        if (m) found.push({ name: n, num: parseInt(m[1], 10) });
+    }
+
+    if (found.length === 0) return null;
+
+    found.sort((a, b) => a.num - b.num);
+    return found;
+}
+
+// `stats` (optional) receives `partTokens`: the token size of every
+// part WITHOUT the notice, so the same part size can be reused.
+async function mergeStructParts(dirPath, found, stats = null) {
+    // Parts must be consecutive from 1 so nothing is silently lost.
+    for (let i = 0; i < found.length; i++) {
+        if (found[i].num !== i + 1) {
+            throw new Error(`Missing part: expected struct_part_${i + 1}.txt in "${dirPath}".`);
+        }
+    }
+
+    if (stats) stats.partTokens = [];
+
+    let merged = '';
+    for (let i = 0; i < found.length; i++) {
+        let partContent = await fs.readFile(path.join(dirPath, found[i].name), 'utf8');
+        partContent = partContent.replace(/\r\n/g, '\n');
+
+        if (i === 0) {
+            const notice = buildPartsNotice(found.length);
+            if (partContent.startsWith(notice)) {
+                partContent = partContent.slice(notice.length);
+            } else {
+                // Part count differs from the original split: strip the
+                // notice block by its structure instead.
+                partContent = partContent.replace(
+                    /^={50}\nNOTICE: CODE IS SENT IN MULTIPLE PARTS\n={50}\n\n[\s\S]*?\n={50}\n\n/,
+                    ''
+                );
+            }
+        }
+
+        if (stats) stats.partTokens.push(estimateStructTokens(partContent));
+
+        merged += partContent;
+    }
+
+    return merged;
+}
+
+// Build the interactiveMode() state for a merged struct.
+//   * Same shape `node Struct.js <structfile>` uses (P flow).
+//   * If the struct came from the customize wizard, the state is
+//     returned with `wizard.enabled` so the wizard reopens at its last
+//     step with every answer restored:
+//       1) exact restore from the saved "last" state when it is the
+//          same struct (same files + same USER REQUEST) - this also
+//          brings back the parser selections;
+//       2) otherwise the options are detected from the struct text
+//          (instructions, deep-think budget/strategy, reference-only,
+//          output format). Parser selections cannot be recovered from
+//          the text, so parsed files come back as normal files.
+//   * Unless `singleMode`, generation is armed to write the parts
+//     again (same size as the merged parts).
+async function buildMergedPartsState(merged, stats, partsCount, singleMode) {
+    const tmpMerged = path.join(os.tmpdir(), `merge_parts_${process.pid}.txt`);
+    let state;
+    try {
+        await fs.writeFile(tmpMerged, merged, 'utf8');
+        state = await extractStateFromStruct(tmpMerged);
+    } finally {
+        try { await fs.unlink(tmpMerged); } catch { /* ignore */ }
+    }
+
+    const content = merged.replace(/\r\n/g, '\n');
+
+    let restored = false;
+    const last = await loadLastState();
+    if (
+        last && last.wizard && last.wizard.enabled &&
+        Array.isArray(last.files) &&
+        typeof last.userDemand === 'string' &&
+        last.userDemand.trim() === (state.userDemand || '').trim() &&
+        last.files.length === state.files.length &&
+        last.files.every(f => state.files.includes(f))
+    ) {
+        state = { ...last };
+        delete state.promptFlow;
+        restored = true;
+    }
+
+    if (!restored) {
+        state.includeInstructions = /^AI INSTRUCTIONS$/m.test(content);
+
+        let deep = false;
+        if (/^DEEP THINKING INSTRUCTION$/m.test(content)) {
+            deep = true;
+            state.deepthinkInstruction = true;
+
+            const bm = content.match(/\*\*\* HARD FLOOR: ([\d.,]+) TOKENS OF <thinking> CONTENT \*\*\*/);
+            if (bm) {
+                const b = parseInt(bm[1].replace(/[.,]/g, ''), 10);
+                if (Number.isFinite(b) && b > 0) state.deepthinkBudget = b;
+            }
+
+            const strategyNames = {
+                'AUTO': 'auto',
+                'SOCRATIC': 'socratic',
+                'ADVERSARIAL': 'adversarial',
+                'DECOMPOSITION': 'decomposition',
+                'INVARIANT-FOCUSED': 'invariant',
+                'COUNTEREXAMPLE-HUNTING': 'counterexample',
+                'CUSTOM': 'custom',
+            };
+            const sm = content.match(/REQUIRED STRATEGY \(the ONLY strategy to use in this block\):\n  ([A-Z-]+) /);
+            if (sm && strategyNames[sm[1]]) state.deepthinkStrategy = strategyNames[sm[1]];
+
+            if (state.deepthinkStrategy === 'custom') {
+                const cm = content.match(/CUSTOM STRATEGY \(follow this exactly\)\n-{50}\n\n([\s\S]*?)\n\n-{50}\n/);
+                if (cm) state.deepthinkCustomStrategy = cm[1];
+            }
+        }
+
+        const parsedDetected = /^\s*PARSED FILE: /m.test(content);
+        const customFlow =
+            !state.includeInstructions ||
+            deep ||
+            parsedDetected ||
+            state.referenceOnly.length > 0 ||
+            state.outputFormat !== 'tagged';
+
+        if (customFlow) {
+            // Back to the customize wizard (not the P prompt editor).
+            delete state.promptFlow;
+            state.wizard = {
+                enabled: true,
+                lastRow: 'save',
+                parseChoice: 'no',
+                refChoice: state.referenceOnly.length > 0 ? 'yes' : 'no',
+            };
+        }
+    }
+
+    if (singleMode) {
+        state.splitEnabled = false;
+    } else {
+        const tokens = (partsCount > 1 && stats && stats.partTokens && stats.partTokens.length > 0)
+            ? Math.max(...stats.partTokens)
+            : 30000;
+        state.splitEnabled = true;
+        state.splitMode = 'tokens';
+        state.splitTokensPerPart = Math.max(1, tokens);
+        state.splitPartsCount = partsCount;
+        state.splitDefault = true;
+    }
+
+    return state;
+}
+
+// ============================================================
 //  Main entry point
 // ============================================================
 async function main() {
     const args = process.argv.slice(2);
 
     if (args.length > 0) {
+        // `node Struct.js <struct_parts_dir> [--single] [--file [out]]` ->
+        // merge the parts written by `split` back into one struct.
+        //   (default)  return to the prompt / customize flow; finishing
+        //              the generation writes the parts AGAIN.
+        //   --single   same, but finishing writes a single struct.txt.
+        //   --file     only merge and write ./struct.txt (or [out]).
+        // Only triggers when a directory arg actually holds
+        // struct_part_N.txt files, so every other argument keeps its
+        // exact previous behavior.
+        {
+            const wantsFile = args.includes('--file');
+            const wantsSingle = args.includes('--single') || args.includes('--struct');
+            const plainArgs = args.filter(a => a !== '--file' && a !== '--single' && a !== '--struct');
+            let partsDir = null;
+            let partsFound = null;
+            let outArg = null;
+
+            for (const a of plainArgs) {
+                if (partsDir === null) {
+                    let isDir = false;
+                    try { isDir = (await fs.stat(a)).isDirectory(); } catch { /* not a dir */ }
+                    if (isDir) {
+                        const f = await readStructPartsDir(a);
+                        if (f) {
+                            partsDir = a;
+                            partsFound = f;
+                            continue;
+                        }
+                    }
+                }
+                if (outArg === null) outArg = a;
+            }
+
+            if (partsDir !== null) {
+                const mergeStats = {};
+                let merged;
+                try {
+                    merged = await mergeStructParts(partsDir, partsFound, mergeStats);
+                } catch (err) {
+                    console.error(`Error: ${err.message}`);
+                    process.exit(1);
+                }
+
+                if (wantsFile) {
+                    const outName = outArg || 'struct.txt';
+                    try {
+                        await fs.writeFile(outName, merged, 'utf8');
+                    } catch (err) {
+                        console.error(`Error writing "${outName}": ${err.message}`);
+                        process.exit(1);
+                    }
+                    console.log(`Merged ${partsFound.length} part(s) into: ${path.resolve(outName)}`);
+                    console.log(`Tokens: ${formatNumber(estimateStructTokens(merged))}`);
+                    return;
+                }
+
+                let mergedState;
+                try {
+                    mergedState = await buildMergedPartsState(merged, mergeStats, partsFound.length, wantsSingle);
+                } catch (err) {
+                    console.error(`Error: ${err.message}`);
+                    process.exit(1);
+                }
+
+                if (mergedState.files.length === 0 && !mergedState.userDemand) {
+                    console.error('Merged struct has no FILE: headers and no USER REQUEST.');
+                    process.exit(1);
+                }
+
+                await interactiveMode(mergedState);
+                return;
+            }
+        }
+
         // `node Struct.js extract <structfile>` -> direct runner that
         // extracts the USER REQUEST from a struct file into ./result.
         // Additive: does NOT touch the save/load flow below.
