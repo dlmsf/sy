@@ -30,6 +30,16 @@ class ModuleBundler {
     this.debug           = options.debug === true;
 
     /**
+     * When true, every bundled module is pre-processed so that all
+     * file-location references (import.meta.url / dirname / filename and
+     * literal relative dynamic imports) are replaced by GLOBAL absolute
+     * paths of the ORIGINAL source file. The bundle therefore no longer
+     * depends on where it is stored or run from.
+     * @type {boolean}
+     */
+    this.globalPaths     = options.globalPaths === true;
+
+    /**
      * Optional IN-MEMORY source overrides.
      *
      * A `Map<string, string>` keyed by ABSOLUTE resolved file path. When
@@ -471,6 +481,102 @@ class ModuleBundler {
     return importPath;
   }
 
+  // ---------- Global path resolution (pre-bundle) ----------
+  //
+  // Replaces every file-location reference of a module with an absolute,
+  // system-level path of that module's ORIGINAL file, so the packed
+  // bundle works wherever it is stored/run. Strings, template literals
+  // and comments are left untouched. Lines containing process.argv[1]
+  // (main-script checks) are skipped so transformMainCheck still works.
+  _resolveGlobalPaths(content, filePath) {
+    if (typeof content !== 'string' || content.length === 0) return content;
+
+    const absFile = resolve(filePath);
+    const absDir  = dirname(absFile);
+    const fileUrl = url.pathToFileURL(absFile).href;
+    const metaMap = {
+      'import.meta.url':      JSON.stringify(fileUrl),
+      'import.meta.dirname':  JSON.stringify(absDir),
+      'import.meta.filename': JSON.stringify(absFile)
+    };
+    const isId = (ch) => !!ch && /[\w$]/.test(ch);
+
+    let out = '';
+    let i = 0;
+    const n = content.length;
+
+    while (i < n) {
+      const c  = content[i];
+      const nx = content[i + 1];
+
+      // line comment
+      if (c === '/' && nx === '/') {
+        const e = content.indexOf('\n', i);
+        const end = e === -1 ? n : e;
+        out += content.slice(i, end);
+        i = end;
+        continue;
+      }
+      // block comment
+      if (c === '/' && nx === '*') {
+        const e = content.indexOf('*/', i + 2);
+        const end = e === -1 ? n : e + 2;
+        out += content.slice(i, end);
+        i = end;
+        continue;
+      }
+      // strings / template literals (copied verbatim)
+      if (c === '"' || c === "'" || c === '`') {
+        let j = i + 1;
+        while (j < n) {
+          if (content[j] === '\\') { j += 2; continue; }
+          if (content[j] === c) { j++; break; }
+          if (c !== '`' && content[j] === '\n') break;
+          j++;
+        }
+        const end = Math.min(j, n);
+        out += content.slice(i, end);
+        i = end;
+        continue;
+      }
+
+      if (c === 'i' && !isId(content[i - 1]) && content[i - 1] !== '.') {
+        let replaced = false;
+
+        for (const key of Object.keys(metaMap)) {
+          if (content.startsWith(key, i) && !isId(content[i + key.length])) {
+            const ls = content.lastIndexOf('\n', i - 1) + 1;
+            const le = content.indexOf('\n', i);
+            const line = content.slice(ls, le === -1 ? n : le);
+            if (line.includes('process.argv[1]')) break; // main-check: keep as is
+            out += metaMap[key];
+            i += key.length;
+            replaced = true;
+            break;
+          }
+        }
+        if (replaced) continue;
+
+        // dynamic import with a relative literal specifier
+        const m = /^import\s*\(\s*(['"])(\.{1,2}\/[^'"\n]*)\1/.exec(content.slice(i, i + 400));
+        if (m) {
+          let resolvedImport = null;
+          try { resolvedImport = this.resolveModulePath(m[2], absFile); } catch (_) {}
+          if (resolvedImport) {
+            out += `import(${JSON.stringify(url.pathToFileURL(resolvedImport).href)}`;
+            i += m[0].length;
+            continue;
+          }
+        }
+      }
+
+      out += c;
+      i++;
+    }
+
+    return out;
+  }
+
   // ---------- Main-check transform ----------
   transformMainCheck(content, isEntry) {
     let out = content;
@@ -670,6 +776,12 @@ class ModuleBundler {
     const exports         = this.parseExports(originalContent);
 
     let cleanedContent = this.stripAllModuleSyntax(originalContent, imports);
+
+    // PRE-PACK: convert every file-location reference of this module
+    // into a global absolute path (before main-check transformation).
+    if (this.globalPaths) {
+      cleanedContent = this._resolveGlobalPaths(cleanedContent, filePath);
+    }
 
     const isEntry = (filePath === this.entryFile);
     cleanedContent = this.transformMainCheck(cleanedContent, isEntry);
@@ -32515,7 +32627,8 @@ this.HUD = new TerminalHUD({
       // bundle import the SAME global SyAPP.js that produced it, instead
       // of resolving the import relative to the user's source file (which
       // may point at a stale local copy of SyAPP.js).
-      syappRuntimeUrl: options.syappRuntimeUrl || import.meta.url
+      syappRuntimeUrl: options.syappRuntimeUrl || import.meta.url,
+      globalPaths: options.globalPaths !== false
     });
 
     bundler.processModule(bundler.entryFile);
@@ -41512,7 +41625,8 @@ ${_vc.brightYellow('NOTES')}
         const bundler = new ModuleBundler(absFile, {
           ignoreImports: ['SyAPP.js'],
           syappRuntimeUrl: import.meta.url,
-          sourceOverrides: overrides
+          sourceOverrides: overrides,
+          globalPaths: true
         });
         bundler.processModule(bundler.entryFile);
         let bundled = bundler.generateBundle();
