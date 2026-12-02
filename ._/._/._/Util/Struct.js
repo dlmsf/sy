@@ -3020,6 +3020,111 @@ async function getGitCommits(repoPath, branch, limit = 1000) {
     });
 }
 
+async function getGitTags(repoPath) {
+    try {
+        const { stdout } = await execGit([
+            '-C', repoPath, 'tag', '--sort=-creatordate',
+        ]);
+        return stdout.split('\n').map(l => l.trim()).filter(Boolean);
+    } catch {
+        return [];
+    }
+}
+
+async function getGitCommitsBetween(repoPath, startRef, endRef) {
+    const format = '%H|%an|%ae|%at|%s';
+    const { stdout } = await execGit([
+        '-C', repoPath, 'log',
+        startRef + '..' + endRef,
+        '--format=' + format,
+    ]);
+    const lines = stdout.split('\n').filter(Boolean);
+    return lines.map(line => {
+        const p = line.split('|');
+        return {
+            hash: p[0] || '',
+            author: p[1] || '',
+            email: p[2] || '',
+            timestamp: parseInt(p[3], 10) || 0,
+            subject: p[4] || '',
+        };
+    });
+}
+
+function parseCommitLine(line) {
+    const p = line.split('|');
+    return {
+        hash: p[0] || '',
+        author: p[1] || '',
+        email: p[2] || '',
+        timestamp: parseInt(p[3], 10) || 0,
+        subject: p[4] || '',
+    };
+}
+
+async function fetchFilteredCommits(repoPath, branchName, activeRange, activeFile) {
+    const format = '%H|%an|%ae|%at|%s';
+    const baseArgs = ['-C', repoPath, 'log'];
+    if (activeRange) {
+        baseArgs.push(activeRange.startTag + '..' + activeRange.endTag);
+    } else {
+        baseArgs.push(branchName);
+    }
+    baseArgs.push('--format=' + format);
+
+    const pathFilter = activeFile ? activeFile.path : null;
+    if (pathFilter) baseArgs.push('--', pathFilter);
+
+    if (!activeFile) {
+        const { stdout } = await execGit(baseArgs);
+        return stdout.split('\n').filter(Boolean).map(parseCommitLine);
+    }
+
+    const mode = activeFile.mode === 'oldest' ? 'oldest' : 'recent';
+    const useAll = !!activeFile.useAll;
+    const limit = Number.isFinite(activeFile.customLimit) && activeFile.customLimit > 0
+        ? activeFile.customLimit
+        : 10;
+
+    const makeArgs = (extra) => {
+        const sepIdx = baseArgs.indexOf('--');
+        const a = baseArgs.slice(0, sepIdx);
+        if (extra && extra.length) a.push(...extra);
+        a.push('--', pathFilter);
+        return a;
+    };
+
+    if (useAll) {
+        const { stdout } = await execGit(makeArgs([]));
+        const list = stdout.split('\n').filter(Boolean).map(parseCommitLine);
+        return mode === 'oldest' ? list.reverse() : list;
+    }
+
+    if (mode === 'recent') {
+        const { stdout } = await execGit(makeArgs(['--max-count=' + limit]));
+        return stdout.split('\n').filter(Boolean).map(parseCommitLine);
+    }
+
+    const countArgs = ['-C', repoPath, 'rev-list', '--count'];
+    if (activeRange) {
+        countArgs.push(activeRange.startTag + '..' + activeRange.endTag);
+    } else {
+        countArgs.push(branchName);
+    }
+    countArgs.push('--', pathFilter);
+    const { stdout: countOut } = await execGit(countArgs);
+    const total = parseInt(countOut.trim(), 10) || 0;
+    if (total === 0) return [];
+
+    const effLimit = Math.min(limit, total);
+    const skip = total - effLimit;
+    const extras = [];
+    if (skip > 0) extras.push('--skip=' + skip);
+    extras.push('--max-count=' + effLimit);
+    const { stdout } = await execGit(makeArgs(extras));
+    return stdout.split('\n').filter(Boolean).map(parseCommitLine).reverse();
+}
+
 async function generateMinimalCommitDiff(repoPath, commitHashes) {
     if (!commitHashes || commitHashes.length === 0) return '';
     const oldestFirst = commitHashes.slice().reverse();
@@ -5285,14 +5390,50 @@ async function interactiveMode(initialState = null) {
 
         const PAGE_SIZE = 20;
         let pageIndex = 0;
-        const totalPages = Math.ceil(commits.length / PAGE_SIZE);
+        let totalPages = Math.ceil(commits.length / PAGE_SIZE);
         const selectedHashes = new Set();
+
+        const baseCommits = commits;
+
+        let activeRange = null;
+        let activeFile = null;
+
+        const describeFileFilter = () => {
+            if (!activeFile) return '(none)';
+            const order = activeFile.mode === 'oldest' ? 'oldest' : 'recent';
+            const scope = activeFile.useAll ? 'ALL' : String(activeFile.customLimit);
+            return `${order} ${scope}`;
+        };
+
+        const refreshFilteredList = async (selectAll) => {
+            const filtered = (activeRange || activeFile)
+                ? await fetchFilteredCommits(repoPath, branchName, activeRange, activeFile)
+                : null;
+            commits = filtered === null ? baseCommits : filtered;
+            pageIndex = 0;
+            totalPages = Math.max(1, Math.ceil(commits.length / PAGE_SIZE));
+            if (selectAll) {
+                selectedHashes.clear();
+                for (const c of commits) selectedHashes.add(c.hash);
+            }
+        };
 
         while (true) {
             clearScreen();
             console.log(`${BOLD}${GREEN}=== SELECT COMMITS ===${RESET}`);
             console.log(`${BOLD}Repo:${RESET} ${YELLOW}${repoPath}${RESET}  ${BOLD}Branch:${RESET} ${YELLOW}${branchName}${RESET}`);
-            console.log(`${BOLD}Page ${pageIndex + 1}/${totalPages} | Selected: ${selectedHashes.size} commit(s)${RESET}`);
+            console.log(`${BOLD}Page ${pageIndex + 1}/${totalPages} | Selected: ${selectedHashes.size} commit(s) | Total: ${commits.length}${RESET}`);
+            if (activeRange || activeFile) {
+                const filterParts = [];
+                if (activeRange) filterParts.push(`range ${activeRange.startTag}..${activeRange.endTag}`);
+                if (activeFile) filterParts.push(`file "${activeFile.path}" (${describeFileFilter()})`);
+                console.log(`${MAGENTA}Active filters: ${filterParts.join(' + ')}${RESET}`);
+                if (activeFile) {
+                    const scopeLabel = activeFile.useAll ? 'ALL' : String(activeFile.customLimit);
+                    const otherScope = activeFile.useAll ? String(activeFile.customLimit) : 'ALL';
+                    console.log(`${MAGENTA}  o = invert order (recent<->oldest)   t = toggle ${scopeLabel}<->${otherScope}${RESET}`);
+                }
+            }
             console.log('-'.repeat(60));
 
             const pageStart = pageIndex * PAGE_SIZE;
@@ -5306,7 +5447,7 @@ async function interactiveMode(initialState = null) {
             });
             console.log('-'.repeat(60));
 
-            const prompt = 'Enter: numbers (1,3,5 or 2-4) | all | none | next | prev | done | cancel';
+            const prompt = 'Enter: nums(1,3 | 2-4) | all | none | next | prev | file | range | more | o(order) | t(toggle-all) | reset | done | cancel';
             const input = await askQuestion(`\n${prompt}:`);
             if (!input || input.trim() === '') continue;
             const cmd = input.trim().toLowerCase();
@@ -5326,6 +5467,196 @@ async function interactiveMode(initialState = null) {
             }
             if (cmd === 'prev' || cmd === 'p') {
                 if (pageIndex > 0) pageIndex--;
+                continue;
+            }
+            if (cmd === 'file' || cmd === 'f') {
+                const fileInput = await askQuestion('File path (relative to repo root, optional count after space, empty to cancel):');
+                if (!fileInput || fileInput.trim() === '') continue;
+
+                let filePath = fileInput.trim();
+                let customLimit = 10;
+                const fileParts = fileInput.trim().split(/\s+/);
+                if (fileParts.length >= 2) {
+                    const maybeLimit = parseInt(fileParts[fileParts.length - 1], 10);
+                    if (Number.isFinite(maybeLimit) && maybeLimit > 0) {
+                        customLimit = maybeLimit;
+                        filePath = fileParts.slice(0, -1).join(' ');
+                    }
+                }
+
+                const prevMode = activeFile ? activeFile.mode : 'recent';
+                const prevUseAll = activeFile ? activeFile.useAll : false;
+
+                activeFile = {
+                    path: filePath,
+                    customLimit,
+                    mode: prevMode,
+                    useAll: prevUseAll,
+                };
+                try {
+                    await refreshFilteredList(true);
+                    if (commits.length === 0) {
+                        console.log(`${YELLOW}No commits match the current filters.${RESET}`);
+                    } else {
+                        console.log(`${GREEN}✓ ${commits.length} commit(s) matching file "${filePath}"${activeRange ? ` in range ${activeRange.startTag}..${activeRange.endTag}` : ''} (${describeFileFilter()}, all selected).${RESET}`);
+                    }
+                    await askQuestion('Press Enter to continue...');
+                } catch (err) {
+                    activeFile = null;
+                    console.log(`${RED}Failed to filter by file: ${err.message}${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                }
+                continue;
+            }
+            if (cmd === 'range' || cmd === 'r') {
+                let tags;
+                try {
+                    tags = await getGitTags(repoPath);
+                } catch (err) {
+                    console.log(`${RED}Failed to list tags: ${err.message}${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                    continue;
+                }
+                if (tags.length === 0) {
+                    console.log(`${YELLOW}No tags found in repository.${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                    continue;
+                }
+
+                console.log(`\n${BOLD}Available tags (newest first):${RESET}`);
+                tags.forEach((t, i) => console.log(`  ${i + 1}. ${t}`));
+
+                const startInput = await askQuestion('\nStart version (tag name or number, empty to cancel):');
+                if (!startInput || startInput.trim() === '') continue;
+
+                let startTag = startInput.trim();
+                if (!tags.includes(startTag) && /^\d+$/.test(startTag)) {
+                    const startNum = parseInt(startTag, 10);
+                    if (Number.isFinite(startNum) && startNum >= 1 && startNum <= tags.length) {
+                        startTag = tags[startNum - 1];
+                    }
+                }
+
+                const endInput = await askQuestion('End version (tag name or number, empty to cancel):');
+                if (!endInput || endInput.trim() === '') continue;
+
+                let endTag = endInput.trim();
+                if (!tags.includes(endTag) && /^\d+$/.test(endTag)) {
+                    const endNum = parseInt(endInput, 10);
+                    if (Number.isFinite(endNum) && endNum >= 1 && endNum <= tags.length) {
+                        endTag = tags[endNum - 1];
+                    }
+                }
+
+                activeRange = { startTag, endTag };
+                try {
+                    await refreshFilteredList(true);
+                    if (commits.length === 0) {
+                        console.log(`${YELLOW}No commits between ${startTag} and ${endTag}${activeFile ? ` touching "${activeFile.path}"` : ''}.${RESET}`);
+                    } else {
+                        console.log(`${GREEN}✓ ${commits.length} commit(s) between ${startTag} and ${endTag}${activeFile ? ` touching "${activeFile.path}" (${describeFileFilter()})` : ''} (all selected).${RESET}`);
+                    }
+                    await askQuestion('Press Enter to continue...');
+                } catch (err) {
+                    activeRange = null;
+                    console.log(`${RED}Failed to filter by range: ${err.message}${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                }
+                continue;
+            }
+            if (cmd === 'more' || cmd === 'less') {
+                if (!activeFile) {
+                    console.log(`${YELLOW}No file filter active. Use "file" first, then "more" to change its count.${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                    continue;
+                }
+
+                const moreInput = await askQuestion(`Current custom limit: ${activeFile.customLimit}. New count (empty to cancel):`);
+                if (!moreInput || moreInput.trim() === '') continue;
+
+                const parsedLimit = parseInt(moreInput, 10);
+                if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
+                    console.log(`${RED}Invalid count. Use "t" to toggle ALL instead.${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                    continue;
+                }
+
+                activeFile = {
+                    path: activeFile.path,
+                    customLimit: parsedLimit,
+                    mode: activeFile.mode,
+                    useAll: activeFile.useAll,
+                };
+                try {
+                    await refreshFilteredList(true);
+                    if (commits.length === 0) {
+                        console.log(`${YELLOW}No commits match the current filters.${RESET}`);
+                    } else {
+                        console.log(`${GREEN}✓ ${commits.length} commit(s) matching file "${activeFile.path}"${activeRange ? ` in range ${activeRange.startTag}..${activeRange.endTag}` : ''} (${describeFileFilter()}, all selected).${RESET}`);
+                    }
+                    await askQuestion('Press Enter to continue...');
+                } catch (err) {
+                    console.log(`${RED}Failed to update file limit: ${err.message}${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                }
+                continue;
+            }
+            if (cmd === 'o' || cmd === 'order') {
+                if (!activeFile) {
+                    console.log(`${YELLOW}No file filter active. Use "file" first.${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                    continue;
+                }
+                activeFile = {
+                    path: activeFile.path,
+                    customLimit: activeFile.customLimit,
+                    mode: activeFile.mode === 'oldest' ? 'recent' : 'oldest',
+                    useAll: activeFile.useAll,
+                };
+                try {
+                    await refreshFilteredList(true);
+                    const label = activeFile.mode === 'oldest' ? 'oldest' : 'recent';
+                    const scope = activeFile.useAll ? 'ALL commits' : `${activeFile.customLimit} max`;
+                    console.log(`${GREEN}✓ Order: ${label} first (${scope}) — ${commits.length} commit(s), all selected.${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                } catch (err) {
+                    console.log(`${RED}Failed to change order: ${err.message}${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                }
+                continue;
+            }
+            if (cmd === 't' || cmd === 'toggle') {
+                if (!activeFile) {
+                    console.log(`${YELLOW}No file filter active. Use "file" first.${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                    continue;
+                }
+                activeFile = {
+                    path: activeFile.path,
+                    customLimit: activeFile.customLimit,
+                    mode: activeFile.mode,
+                    useAll: !activeFile.useAll,
+                };
+                try {
+                    await refreshFilteredList(true);
+                    const scope = activeFile.useAll ? 'ALL commits (no limit)' : `${activeFile.customLimit} max`;
+                    console.log(`${GREEN}✓ Scope: ${scope} — ${commits.length} commit(s), all selected.${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                } catch (err) {
+                    console.log(`${RED}Failed to toggle scope: ${err.message}${RESET}`);
+                    await askQuestion('Press Enter to continue...');
+                }
+                continue;
+            }
+            if (cmd === 'reset') {
+                activeRange = null;
+                activeFile = null;
+                commits = baseCommits;
+                pageIndex = 0;
+                totalPages = Math.max(1, Math.ceil(commits.length / PAGE_SIZE));
+                selectedHashes.clear();
+                console.log(`${GREEN}✓ Reset to full commit list (${commits.length} commit(s)).${RESET}`);
+                await askQuestion('Press Enter to continue...');
                 continue;
             }
             if (cmd === 'all' || cmd === 'a') {
