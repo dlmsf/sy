@@ -15,6 +15,14 @@ const execFileAsync = promisify(execFile);
 // so the customize wizard (which always passes its own) is unaffected.
 let structDefaultSplit = null;
 
+// PATH MASK: real file path -> path shown in the generated struct.
+// The content is ALWAYS read from the real (original) path; only the
+// paths written in the struct text (FILE: headers, etc.) are masked.
+const structPathMask = new Map();
+function maskPath(filePath) {
+    return structPathMask.get(filePath) || filePath;
+}
+
 // ============================================================
 //  ANSI escape codes for terminal control
 // ============================================================
@@ -1317,7 +1325,7 @@ async function generateStruct(filePaths, outputFileName = 'struct.txt', options 
     } = options;
 
     let structContent = '';
-    const needsPathEnforcement = hasSpecialPathPattern(filePaths);
+    const needsPathEnforcement = hasSpecialPathPattern(filePaths.map(maskPath));
 
     if (includeInstructions) {
         structContent += `${'='.repeat(50)}\n`;
@@ -1357,7 +1365,7 @@ async function generateStruct(filePaths, outputFileName = 'struct.txt', options 
         structContent += generateSafetyWarning();
 
         if (needsPathEnforcement) {
-            structContent += generatePathEnforcement(filePaths, outputFormat);
+            structContent += generatePathEnforcement(filePaths.map(maskPath), outputFormat);
         }
 
         if (parsedFiles && parsedFiles.size > 0) {
@@ -1390,7 +1398,7 @@ async function generateStruct(filePaths, outputFileName = 'struct.txt', options 
             structContent += `classes/interfaces in the actual (unfiltered) file.\n
 `;
             for (const [filePath, info] of parsedFiles.entries()) {
-                structContent += `  PARSED FILE: ${filePath}\n`;
+                structContent += `  PARSED FILE: ${maskPath(filePath)}\n`;
                 structContent += `  Original size: ${formatNumber(info.originalSize)} bytes | Parsed size: ${formatNumber(info.parsedSize)} bytes
 `;
                 structContent += `  Stats: ${info.stats.containers} containers, ${info.stats.functions} functions, ${info.stats.totalMembers} members
@@ -1577,7 +1585,7 @@ async function generateStruct(filePaths, outputFileName = 'struct.txt', options 
             const content = await fs.readFile(filePath, 'utf8');
 
             structContent += `${'='.repeat(50)}\n`;
-            structContent += `FILE: ${filePath}\n`;
+            structContent += `FILE: ${maskPath(filePath)}\n`;
             structContent += `${'='.repeat(50)}\n`;
 
             // NEW: add reference-only note if applicable
@@ -5092,6 +5100,11 @@ async function interactiveMode(initialState = null) {
 
         const getMaxRows = () => {
             const rows = process.stdout.rows || 24;
+            // Masked files print one extra line each, plus one alert line.
+            const maskedHere = snapshot.filter(f => structPathMask.has(f)).length;
+            if (maskedHere > 0) {
+                return Math.max(1, Math.floor((rows - 9) / 2));
+            }
             return Math.max(1, rows - 8);
         };
 
@@ -5158,6 +5171,11 @@ async function interactiveMode(initialState = null) {
                 } else {
                     console.log(line);
                 }
+
+                // Path mask: show the path that will be written in the struct.
+                if (structPathMask.has(file)) {
+                    console.log(`        ${YELLOW}↳ path in struct:${RESET} ${GREEN}${structPathMask.get(file)}${RESET} ${MAGENTA}(masked - tokens/content from the original file)${RESET}`);
+                }
             });
 
             if (snapshot.length > max) {
@@ -5176,6 +5194,12 @@ async function interactiveMode(initialState = null) {
             }
             if (referenceOnlyFiles.size > 0) {
                 console.log(`${YELLOW}${referenceOnlyFiles.size} file(s) marked REFERENCE-ONLY (do not modify).${RESET}`);
+            }
+            {
+                const maskedSelected = snapshot.filter(f => selectedFiles.has(f) && structPathMask.has(f)).length;
+                if (maskedSelected > 0) {
+                    console.log(`${YELLOW}${BOLD}⚠ ${maskedSelected} file(s) will appear in the struct with a DIFFERENT path (mask). Tokens and content come from the original files.${RESET}`);
+                }
             }
         };
 
@@ -5829,7 +5853,83 @@ async function interactiveMode(initialState = null) {
             console.log(`Only this leading part is replaced; sub-paths are kept.`);
             console.log(`Empty answer = cancel. Relative paths and ~ are accepted.\n`);
 
-            const rootAnswer = await askQuestion('Old root (Enter = detected one above):');
+            // Interactive prefix picker: mark with the arrow keys how
+            // many leading path segments are the "old root" to replace.
+            // Resolves to the chosen prefix string, false (= user wants
+            // to type the path) or null (= cancelled).
+            const pickOldRootSegments = (currentRoot) => new Promise(resolve => {
+                const lead = currentRoot.startsWith(path.sep) ? path.sep : '';
+                const segs = currentRoot.split(path.sep).filter(s => s !== '');
+                let count = segs.length;
+                let drawn = 0;
+
+                const buildPrefix = (n) => {
+                    const p = lead + segs.slice(0, n).join(path.sep);
+                    return p === '' ? path.sep : p;
+                };
+
+                const draw = () => {
+                    if (drawn > 0) process.stdout.write('\x1b[' + drawn + 'A\x1b[J');
+                    const shown = segs
+                        .map((s, i) => (i < count ? `${REVERSE}${GREEN}${s}${RESET}` : s))
+                        .join(path.sep);
+                    const rest = segs.slice(count).join(path.sep);
+                    const lines = [
+                        `${BOLD}Mark the part to REPLACE${RESET} (beginning of the path):`,
+                        `  ${lead}${shown}`,
+                        `  Will replace: ${GREEN}${BOLD}${buildPrefix(count)}${RESET}`,
+                        `  Will keep:    ${rest === '' ? '(nothing - files sit directly in the root)' : path.sep + rest + path.sep + '...'}`,
+                        `${YELLOW}Left/Right = mark less/more | Home/End = none/all | Enter = confirm | T = type path | Esc = cancel${RESET}`
+                    ];
+                    process.stdout.write(lines.join(LF) + LF);
+                    drawn = lines.length;
+                };
+
+                const finish = (value) => {
+                    process.stdin.removeListener('data', onKey);
+                    process.stdin.setRawMode(false);
+                    resolve(value);
+                };
+
+                const onKey = (k) => {
+                    if (k === '\u0003' || k === '\u001b' || k === 'q' || k === 'Q') { finish(null); return; }
+                    if (k === '\r' || k === '\n') { finish(buildPrefix(count)); return; }
+                    if (k === 't' || k === 'T') { finish(false); return; }
+                    if (k === '\u001b[D' || k === 'h') {
+                        if (count > 0) count--;
+                    } else if (k === '\u001b[C' || k === 'l') {
+                        if (count < segs.length) count++;
+                    } else if (k === '\u001b[H' || k === '\u001b[1~' || k === '0') {
+                        count = 0;
+                    } else if (k === '\u001b[F' || k === '\u001b[4~' || k === '$') {
+                        count = segs.length;
+                    } else {
+                        return;
+                    }
+                    draw();
+                };
+
+                process.stdin.setEncoding('utf8');
+                process.stdin.setRawMode(true);
+                process.stdin.resume();
+                process.stdin.on('data', onKey);
+                draw();
+            });
+
+            const pickedRoot = await pickOldRootSegments(oldRoot);
+            if (pickedRoot === null) {
+                console.log(`${YELLOW}Cancelled.${RESET}`);
+                await askQuestion('Press Enter to return...');
+                return;
+            }
+
+            let rootAnswer = '';
+            if (pickedRoot === false) {
+                rootAnswer = await askQuestion('Old root (type the path to replace, Enter = keep detected):');
+            } else {
+                oldRoot = pickedRoot;
+                console.log(`\nReplacing: ${GREEN}${BOLD}${oldRoot}${RESET}  ->  (type the new root below)`);
+            }
             if (rootAnswer !== '') {
                 let customOld = rootAnswer;
                 if (customOld === '~' || customOld.startsWith('~/')) {
@@ -5838,7 +5938,16 @@ async function interactiveMode(initialState = null) {
                 oldRoot = path.resolve(customOld);
             }
 
-            const newAnswer = await askQuestion('New root path:');
+            const newAnswer = await askQuestion('New root path (shown in the struct only; "-" = remove mask; empty = cancel):');
+            if (newAnswer === '-') {
+                let cleared = 0;
+                for (const f of files) {
+                    if (structPathMask.delete(f)) cleared++;
+                }
+                console.log(`${GREEN}Path mask removed from ${cleared} file(s).${RESET}`);
+                await askQuestion('Press Enter to return...');
+                return;
+            }
             if (newAnswer === '') {
                 console.log(`${YELLOW}Cancelled.${RESET}`);
                 await askQuestion('Press Enter to return...');
@@ -5862,18 +5971,12 @@ async function interactiveMode(initialState = null) {
                     continue;
                 }
                 const target = path.join(newRoot, rel);
-                let exists = true;
-                try {
-                    const st = await fs.stat(target);
-                    if (!st.isFile()) exists = false;
-                } catch {
-                    exists = false;
-                }
-                if (!exists) missing++;
+                // MASK only: the target file/folder does NOT need to exist.
+                const exists = true;
                 mappings.push({ from: f, to: target, exists });
             }
 
-            const movable = mappings.filter(m => m.exists && m.from !== m.to);
+            const movable = mappings.filter(m => m.from !== m.to);
 
             console.log(`\n${BOLD}Preview:${RESET}`);
             mappings.slice(0, 8).forEach(m => {
@@ -5884,7 +5987,7 @@ async function interactiveMode(initialState = null) {
                 console.log(`  ... and ${mappings.length - 8} more`);
             }
             console.log(
-                `\n${GREEN}${movable.length} file(s) will be moved${RESET}` +
+                `\n${GREEN}${movable.length} file(s) will show the new path in the struct (content still read from the original files)${RESET}` +
                 (missing > 0 ? ` | ${RED}${missing} not found under the new root (kept as is)${RESET}` : '') +
                 (outside > 0 ? ` | ${YELLOW}${outside} outside the old root (kept as is)${RESET}` : '')
             );
@@ -5895,27 +5998,22 @@ async function interactiveMode(initialState = null) {
                 return;
             }
 
-            const confirm = await askQuestion('Apply? (y/N):');
-            if (confirm.toLowerCase() !== 'y') {
+            const confirm = await askQuestion('Apply? (Y/n):');
+            if (confirm.toLowerCase() === 'n') {
                 console.log(`${YELLOW}Cancelled.${RESET}`);
                 await askQuestion('Press Enter to return...');
                 return;
             }
 
-            let parsedDropped = 0;
+            // MASK: the selection keeps the REAL paths (content, parsed
+            // filters and reference-only flags stay intact). Only the
+            // path written in the generated struct is replaced.
             for (const m of movable) {
-                const wasReference = referenceOnlyFiles.has(m.from);
-                if (parsedFiles.has(m.from)) parsedDropped++;
-                deselectFile(m.from);
-                await selectFile(m.to);
-                if (wasReference) referenceOnlyFiles.add(m.to);
+                structPathMask.set(m.from, m.to);
             }
 
-            console.log(`\n${GREEN}Applied: ${movable.length} file(s) moved to the new root.${RESET}`);
-            if (parsedDropped > 0) {
-                console.log(`${YELLOW}${parsedDropped} PARSED file(s) lost their parsed filter (new file = new content); re-parse if needed.${RESET}`);
-            }
-            console.log(`${BOLD}Selection now: ${selectedFiles.size} file(s).${RESET}`);
+            console.log(`\n${GREEN}Applied: ${movable.length} file(s) now show the new root in the generated struct.${RESET}`);
+            console.log(`${BOLD}Selection unchanged: ${selectedFiles.size} file(s) (content comes from the original paths).${RESET}`);
             await askQuestion('Press Enter to return...');
         } finally {
             process.stdin.setRawMode(true);
