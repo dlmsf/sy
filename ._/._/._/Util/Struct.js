@@ -4566,7 +4566,8 @@ async function interactiveMode(initialState = null) {
             console.log(
                 `${BOLD}Keys:${RESET} ↑/↓ move, PgUp/PgDn page, Space toggle, ` +
                 `${YELLOW}[${RESET}/${YELLOW}]${RESET} temp, a all, n none, ` +
-                `${GREEN}G${RESET} gen, ${YELLOW}C${RESET} customize, ${MAGENTA}P${RESET} request, ${YELLOW}B${RESET} back`
+                `${GREEN}G${RESET} gen, ${YELLOW}C${RESET} customize, ${MAGENTA}P${RESET} request, ` +
+                `${BLUE}I${RESET} imports, ${YELLOW}B${RESET} back`
             );
             console.log('─'.repeat(process.stdout.columns || 80));
 
@@ -4835,6 +4836,77 @@ async function interactiveMode(initialState = null) {
                     return;
                 }
 
+                // ---------- select with imports for all selected files ----------
+                if (key === 'I') {
+                    if (selectedFiles.size === 0) {
+                        renderFind(visible);
+                        return;
+                    }
+
+                    process.stdin.removeListener('data', onFindKeypress);
+                    process.stdin.setRawMode(false);
+
+                    console.log(`\n${YELLOW}${BOLD}=== SELECT WITH IMPORTS (ALL SELECTED FILES) ===${RESET}`);
+                    console.log(`Files selected: ${selectedFiles.size}`);
+                    console.log(`Selects every file AND every file it imports (recursively).`);
+                    console.log(`Depth 1 = direct imports only. Press Enter for default (1).`);
+                    console.log(`Type "all" for the full import graph (unlimited depth).\n`);
+
+                    const depthAnswer = await askQuestion('Import depth (default 1, or "all"):');
+
+                    let maxDepth = 1;
+                    const trimmedDepth = depthAnswer.trim().toLowerCase();
+
+                    if (trimmedDepth === 'all') {
+                        maxDepth = Infinity;
+                    } else if (trimmedDepth !== '') {
+                        const parsed = parseInt(trimmedDepth, 10);
+                        if (!isNaN(parsed) && parsed >= 0) {
+                            maxDepth = parsed;
+                        }
+                    }
+
+                    const depthLabel = maxDepth === Infinity ? 'all' : String(maxDepth);
+                    console.log(`\nCollecting imports for ${selectedFiles.size} file(s) (depth: ${depthLabel})...`);
+
+                    let totalFound = 0;
+                    let newlySelected = 0;
+                    const filesToExpand = [...selectedFiles];
+
+                    for (const filePath of filesToExpand) {
+                        if (!isJavaScriptFile(filePath)) continue;
+
+                        let importedFiles = [];
+                        try {
+                            importedFiles = await collectImportedFiles(filePath, maxDepth);
+                        } catch (err) {
+                            console.log(`${RED}Error collecting imports for ${path.basename(filePath)}: ${err.message}${RESET}`);
+                            continue;
+                        }
+
+                        totalFound += importedFiles.length;
+
+                        for (const importedFile of importedFiles) {
+                            if (!selectedFiles.has(importedFile)) {
+                                await selectFile(importedFile);
+                                newlySelected++;
+                            }
+                        }
+                    }
+
+                    console.log(
+                        `${GREEN}✓ Found ${totalFound} import file(s), ` +
+                        `added ${newlySelected} new selection(s).${RESET}`
+                    );
+                    await askQuestion('Press Enter to return...');
+
+                    process.stdin.setRawMode(true);
+                    process.stdin.resume();
+                    process.stdin.on('data', onFindKeypress);
+                    renderFind(visible);
+                    return;
+                }
+
                 // ---------- back to normal browser ----------
                 if (key === 'b' || key === 'B' || key === '\u001b') {
                     process.stdin.removeListener('data', onFindKeypress);
@@ -4896,7 +4968,7 @@ async function interactiveMode(initialState = null) {
         // Toggling only calls selectFile/deselectFile; the snapshot
         // itself never changes, so an excluded file stays visible here
         // and can be re-included.
-        const snapshot = [...selectedFiles].sort();
+        let snapshot = [...selectedFiles].sort();
 
         let cursor = 0;
         let scrollOffset = 0;
@@ -4936,7 +5008,7 @@ async function interactiveMode(initialState = null) {
             console.log('─'.repeat(process.stdout.columns || 80));
             console.log(
                 `${BOLD}Keys:${RESET} ↑/↓ move, PgUp/PgDn page, ` +
-                `${RED}Space${RESET} exclude/include, ${GREEN}Enter/Esc${RESET} back`
+                `${RED}Space${RESET} exclude/include, ${BLUE}I${RESET} imports, ${GREEN}Enter/Esc${RESET} back`
             );
             console.log('─'.repeat(process.stdout.columns || 80));
 
@@ -5030,6 +5102,88 @@ async function interactiveMode(initialState = null) {
                             await selectFile(file);
                         }
                     }
+                    renderList();
+                    return;
+                }
+
+                // ---------- select with imports for all selected files ----------
+                if (key === 'I') {
+                    if (selectedFiles.size === 0) {
+                        renderList();
+                        return;
+                    }
+
+                    process.stdin.removeListener('data', onListKeypress);
+                    process.stdin.setRawMode(false);
+
+                    console.log(`\n${YELLOW}${BOLD}=== SELECT WITH IMPORTS (ALL SELECTED FILES) ===${RESET}`);
+                    console.log(`Files selected: ${selectedFiles.size}`);
+                    console.log(`Selects every file AND every file it imports (recursively).`);
+                    console.log(`Depth 1 = direct imports only. Press Enter for default (1).`);
+                    console.log(`Type "all" for the full import graph (unlimited depth).\n`);
+
+                    const depthAnswer = await askQuestion('Import depth (default 1, or "all"):');
+
+                    let maxDepth = 1;
+                    const trimmedDepth = depthAnswer.trim().toLowerCase();
+
+                    if (trimmedDepth === 'all') {
+                        maxDepth = Infinity;
+                    } else if (trimmedDepth !== '') {
+                        const parsed = parseInt(trimmedDepth, 10);
+                        if (!isNaN(parsed) && parsed >= 0) {
+                            maxDepth = parsed;
+                        }
+                    }
+
+                    const depthLabel = maxDepth === Infinity ? 'all' : String(maxDepth);
+                    console.log(`\nCollecting imports for ${selectedFiles.size} file(s) (depth: ${depthLabel})...`);
+
+                    let totalFound = 0;
+                    let newlySelected = 0;
+                    const newSnapshotFiles = [];
+                    const filesToExpand = [...selectedFiles];
+
+                    for (const filePath of filesToExpand) {
+                        if (!isJavaScriptFile(filePath)) continue;
+
+                        let importedFiles = [];
+                        try {
+                            importedFiles = await collectImportedFiles(filePath, maxDepth);
+                        } catch (err) {
+                            console.log(`${RED}Error collecting imports for ${path.basename(filePath)}: ${err.message}${RESET}`);
+                            continue;
+                        }
+
+                        totalFound += importedFiles.length;
+
+                        for (const importedFile of importedFiles) {
+                            if (!selectedFiles.has(importedFile)) {
+                                await selectFile(importedFile);
+                                if (!snapshot.includes(importedFile)) {
+                                    newSnapshotFiles.push(importedFile);
+                                }
+                                newlySelected++;
+                            }
+                        }
+                    }
+
+                    // Add newly imported files to the snapshot so they
+                    // appear in the list (they were not present when the
+                    // view opened).
+                    if (newSnapshotFiles.length > 0) {
+                        snapshot.push(...newSnapshotFiles);
+                    }
+
+                    console.log(
+                        `${GREEN}✓ Found ${totalFound} import file(s), ` +
+                        `added ${newlySelected} new selection(s).${RESET}`
+                    );
+                    await askQuestion('Press Enter to return...');
+
+                    process.stdin.setRawMode(true);
+                    process.stdin.resume();
+                    process.stdin.on('data', onListKeypress);
                     renderList();
                     return;
                 }
