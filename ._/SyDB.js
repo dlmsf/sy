@@ -4353,8 +4353,12 @@ static get baseUrl() {
  * @static
  * @param {string} type
  */
+/** @private - true when the default was explicitly set in code (temporary override, not persisted) */
+static #defaultStartTypeExplicit = false;
+
 static set defaultStartType(type) {
     this.#defaultStartType = type;
+    this.#defaultStartTypeExplicit = true;
 }
 
 /**
@@ -4363,7 +4367,101 @@ static set defaultStartType(type) {
  * @returns {string}
  */
 static get defaultStartType() {
+    if (this.#defaultStartTypeExplicit) return this.#defaultStartType;
+    return this.getPersistedStartType();
+}
+
+/** @private */
+static #configFile() {
+    return path.join(GLOBAL_BASE_DIR, 'sydb_config.json');
+}
+
+/**
+ * Read the global (system level) persisted default runnage
+ * @static
+ * @returns {string} 'nodejs' or 'c'
+ */
+static getPersistedStartType() {
+    try {
+        const cfg = JSON.parse(fs.readFileSync(this.#configFile(), 'utf-8'));
+        if (cfg && (cfg.defaultStartType === 'c' || cfg.defaultStartType === 'nodejs')) {
+            return cfg.defaultStartType;
+        }
+    } catch {
+        // No config yet or unreadable - fall back to built-in default
+    }
     return this.#defaultStartType;
+}
+
+/**
+ * Persist the global (system level) default runnage
+ * @static
+ * @param {string} type - 'nodejs' or 'c'
+ * @returns {boolean} True if saved
+ */
+static setPersistedStartType(type) {
+    if (type !== 'nodejs' && type !== 'c') return false;
+    try {
+        fs.mkdirSync(GLOBAL_BASE_DIR, { recursive: true });
+        const file = this.#configFile();
+        const tmp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify({
+            defaultStartType: type,
+            updatedAt: new Date().toISOString()
+        }, null, 2), 'utf-8');
+        fs.renameSync(tmp, file);
+        return true;
+    } catch (error) {
+        console.error('Failed to save SYDB default runnage:', error.message);
+        return false;
+    }
+}
+
+/**
+ * Toggle the global default runnage between 'nodejs' and 'c'
+ * @static
+ * @returns {string|null} The new default, or null if it could not be saved
+ */
+static toggleStartType() {
+    const next = this.getPersistedStartType() === 'nodejs' ? 'c' : 'nodejs';
+    return this.setPersistedStartType(next) ? next : null;
+}
+
+/**
+ * Restart the single SYDB instance (known to SyPM as 'sydb') using the
+ * current global default runnage
+ * @static
+ * @async
+ * @returns {Promise<boolean>} True if the server is up again
+ */
+static async Restart() {
+    const wanted = this.defaultStartType;
+    console.log(`Restarting SYDB Server (default runnage: ${wanted === 'nodejs' ? 'NodeJS' : 'C'})...`);
+
+    const names = ['sydb', 'sydb_c', 'sydb_js'];
+    const targets = SyPM.list().filter(p => names.includes(p.name));
+    for (const p of targets) {
+        SyPM.kill(p.id);
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 1500));
+
+    for (const p of targets) {
+        SyPM._removeFromRegistry(p.id);
+    }
+
+    this.#serverStarted = false;
+    this.#serverStarting = false;
+    this.#startPromise = null;
+    this.#currentConnection = null;
+    this.#connections.clear();
+
+    if (await this.#isServerActuallyRunning()) {
+        console.error('A SYDB server is still answering and is not managed by SyPM - stop it manually, then run --restart again');
+        return false;
+    }
+
+    return await this.Start();
 }
 
    // ============================================================================
@@ -4472,7 +4570,7 @@ static async Start(forceNodeJS = false) {
 static async #startServer(forceNodeJS = false) {
     try {
         // Determine which version to start
-        const useNodeJS = forceNodeJS || (this.#defaultStartType === 'nodejs');
+        const useNodeJS = forceNodeJS || (this.defaultStartType === 'nodejs');
         
         if (!useNodeJS) {
             // Try C version first
@@ -4492,7 +4590,7 @@ static async #startServer(forceNodeJS = false) {
                     console.log("Starting SYDB JS HTTP Server...");
                     let db = new JS_SyDB();
                     db.httpServerStart(8080);
-                `, {daemon : true,workingDir : process.cwd(),name : 'sydb_js'});
+                `, {daemon : true,workingDir : process.cwd(),name : 'sydb', uniqueNameLock : true});
 
                 await new Promise(resolve => setTimeout(resolve, 1000));
 
@@ -4513,7 +4611,7 @@ static async #startServer(forceNodeJS = false) {
                 console.log("Starting SYDB JS HTTP Server...");
                 let db = new JS_SyDB();
                 db.httpServerStart(8080);
-            `, {daemon : true,workingDir : process.cwd(),name : 'sydb_js'});
+            `, {daemon : true,workingDir : process.cwd(),name : 'sydb', uniqueNameLock : true});
 
             await new Promise(resolve => setTimeout(resolve, 1000));
 
@@ -5637,6 +5735,8 @@ Usage:
  sydb --server --nodejs [port] # Force NodeJS version (overrides default)
  sydb --server --c [port]      # Force C version (overrides default)
  sydb --server --verbose       # Start HTTP server with extreme logging
+ sydb --toggle [nodejs|c]      # Toggle (or set) the global default runnage (persistent)
+ sydb --restart                # Restart the single SYDB instance using the global default runnage
  sydb --routes                 # Show all HTTP API routes and schemas
  sydb --monit [port] [--host <host>] [--port <port>] [--interval <ms>]  # Live server monitor
 
@@ -5761,6 +5861,16 @@ Use --nodejs or --c flags to override the default version setting
 
        if (args[2] === '--routes') {
            await this.#handleRoutes();
+           return;
+       }
+
+       if (args[2] === '--toggle') {
+           await this.#handleToggle(args);
+           return;
+       }
+
+       if (args[2] === '--restart') {
+           await this.#handleRestart();
            return;
        }
 
@@ -6152,6 +6262,66 @@ static async #handleServer(args) {
        }
 
        process.exit(exitCode);
+   }
+
+   /**
+    * Handle toggle command - persists the global default runnage
+    * @private
+    * @static
+    * @async
+    * @param {Array} args
+    */
+   static async #handleToggle(args) {
+       const label = (type) => (type === 'nodejs' ? 'NodeJS' : 'C');
+       const requested = args[3];
+       const previous = SyDB.getPersistedStartType();
+       let next;
+
+       if (requested === undefined) {
+           next = previous === 'nodejs' ? 'c' : 'nodejs';
+       } else if (requested === 'nodejs' || requested === 'c') {
+           next = requested;
+       } else {
+           console.error(`Error: Invalid version '${requested}'. Use 'nodejs' or 'c'`);
+           process.exit(1);
+       }
+
+       if (!SyDB.setPersistedStartType(next)) {
+           console.error('Error: Could not save the default runnage');
+           process.exit(1);
+       }
+
+       console.log(`SYDB default runnage: ${label(previous)} -> ${label(next)} (saved globally)`);
+       console.log('Run "sydb --restart" to apply it to the running server.');
+   }
+
+   /**
+    * Handle restart command - restarts the single SYDB instance using the global default
+    * @private
+    * @static
+    * @async
+    */
+   static async #handleRestart() {
+       try {
+           const started = await SyDB.Restart();
+           if (!started) {
+               console.error('Failed to restart SYDB Server');
+               process.exit(1);
+           }
+
+           await new Promise(resolve => setTimeout(resolve, 1000));
+
+           const verifyRunning = await SyDB.isServerRunning();
+           if (verifyRunning) {
+               console.log(`SYDB Server restarted and ready (default runnage: ${SyDB.defaultStartType === 'nodejs' ? 'NodeJS' : 'C'})`);
+           } else {
+               console.error('Server restarted but not responding');
+               process.exit(1);
+           }
+       } catch (error) {
+           console.error('Failed to restart SYDB Server:', error.message);
+           process.exit(1);
+       }
    }
 
    /**
